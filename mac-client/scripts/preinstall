@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+# Installer passes the resolved Applications directory as its second argument.
+old="$2/Nuvion Play.app"
+new="$2/Zet.app"
+matches_zet() {
+    [ ! -L "$1" ] && [ -d "$1" ] &&
+        [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist" 2>/dev/null)" = "io.nuvion.play" ]
+}
+
+if [ -e "$new" ] || [ -L "$new" ]; then
+    if ! matches_zet "$new"; then
+        echo "Another item already occupies the Zet.app install path." >&2
+        exit 1
+    fi
+    if matches_zet "$old"; then
+        # Preserve an existing duplicate in the user's Trash without clobbering other items.
+        /bin/mkdir -p -m 700 "$HOME/.Trash"
+        saved=$(/usr/bin/mktemp -d "$HOME/.Trash/Nuvion Play.XXXXXXXX")
+        /bin/mv "$old" "$saved/"
+    fi
+elif matches_zet "$old"; then
+    # PackageKit can now atomically upgrade the bundle at its new path.
+    /bin/mv "$old" "$new"
+fi

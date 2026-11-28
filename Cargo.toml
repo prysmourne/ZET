@@ -1,0 +1,72 @@
+[package]
+name = "zet"
+version = "0.8.6"
+edition = "2024"
+license = "MIT"
+publish = false
+build = "build.rs"
+
+[features]
+qa = []
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+directories = "6"
+eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+gethostname = "1"
+getrandom = "0.4"
+hmac = "0.12"
+if-addrs = "0.15"
+image = { version = "0.25", default-features = false, features = ["png"] }
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
+memchr = "2"
+socket2 = "0.6"
+opus = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+snow = { version = "0.10", default-features = false, features = ["use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+webrtc = "0.14"
+winit = { version = "0.30", features = ["rwh_06", "wayland-dlopen"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-graphics = { version = "0.25", features = ["highsierra"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libloading = "0.8"
+openh264 = "0.9"
+h264-reader = "0.9"
+glow = "0.16"
+glutin = "0.32"
+glutin-winit = "0.5"
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
+rustix = { version = "1", features = ["fs"] }
+x11rb = { version = "0.13", features = ["randr", "composite", "xinput", "shm"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Media_MediaFoundation", "Win32_System_Com"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Devices_Display", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_UI_Shell", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_Com", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Media", "Win32_Security_Cryptography", "Win32_Security_Authorization"] }
+
+[build-dependencies]
+cc = "1"
+embed-resource = "3.0"
+
+[dev-dependencies]
+axum = "0.8"

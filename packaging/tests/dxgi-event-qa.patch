@@ -1,0 +1,76 @@
+--- a/sys/d3d11/gstd3d11screencapturesrc.cpp
++++ b/sys/d3d11/gstd3d11screencapturesrc.cpp
+@@ -71,6 +71,7 @@
+   PROP_WGC_CAPTURE_STATS,
+   PROP_STRICT_CAPTURE_API,
+   PROP_DXGI_CAPTURE_STATS,
++  PROP_QA_DXGI_EVENT,
+   PROP_DXGI_REFRESH,
+ };
+
+@@ -197,6 +198,7 @@
+   gboolean strict_capture_api;
+   gboolean dxgi_active;
+   GstD3D11DxgiStats dxgi_stats;
++  gint qa_dxgi_event;
+   gint dxgi_refresh;
+   GstD3D11DxgiAttempt dxgi_attempt;
+   GstD3D11DxgiCadence dxgi_cadence;
+@@ -445,6 +447,10 @@
+           "Require the selected capture API and an explicit monitor or window",
+           FALSE, (GParamFlags) (G_PARAM_READWRITE | GST_PARAM_MUTABLE_READY |
+               G_PARAM_STATIC_STRINGS)));
++  g_object_class_install_property (gobject_class, PROP_QA_DXGI_EVENT,
++      g_param_spec_boolean ("qa-dxgi-event", "QA event-driven DXGI",
++          "Wait for an independent desktop or cursor update", FALSE,
++          (GParamFlags) (G_PARAM_READWRITE | GST_PARAM_MUTABLE_READY | G_PARAM_STATIC_STRINGS)));
+   g_object_class_install_property (gobject_class, PROP_DXGI_REFRESH,
+       g_param_spec_boolean ("dxgi-refresh", "DXGI refresh",
+           "Emit the current image for a keyframe request", FALSE,
+@@ -570,6 +576,9 @@
+       if (self->capture)
+         gst_d3d11_screen_capture_show_border (self->capture, self->show_border);
+       break;
++    case PROP_QA_DXGI_EVENT:
++      g_atomic_int_set (&self->qa_dxgi_event, g_value_get_boolean (value));
++      break;
+     case PROP_DXGI_REFRESH:
+       g_atomic_int_set (&self->dxgi_refresh, g_value_get_boolean (value));
+       break;
+@@ -634,6 +643,9 @@
+       break;
+     case PROP_WINDOW_CAPTURE_MODE:
+       g_value_set_enum (value, self->hwnd_capture_mode);
++      break;
++    case PROP_QA_DXGI_EVENT:
++      g_value_set_boolean (value, g_atomic_int_get (&self->qa_dxgi_event));
+       break;
+     case PROP_STRICT_CAPTURE_API:
+       g_value_set_boolean (value, g_atomic_int_get (&self->strict_capture_api));
+@@ -1401,7 +1413,7 @@
+   if (fps_n <= 0 || fps_d <= 0)
+     return GST_FLOW_NOT_NEGOTIATED;
+
+-  const bool prefer_events = gst_d3d11_dxgi_event_rate (fps_n, fps_d);
++  const bool prefer_events = g_atomic_int_get (&self->qa_dxgi_event);
+
+   if (self->dxgi_cadence.pinned && self->dxgi_cadence.change_rate (fps_n, fps_d))
+     self->last_frame_no = G_MAXUINT64;
+@@ -1608,6 +1620,17 @@
+   }
+
+   if (measure_dxgi) {
++    if (self->dxgi_cadence.previous.desktop_time != dxgi_frame.desktop_time) {
++      // QueryPerformanceCounter timestamp of a new desktop image, never a cursor repeat.
++      static GstStaticCaps ref = GST_STATIC_CAPS ("timestamp/x-zet-dxgi-qpc");
++      LARGE_INTEGER hz;
++      QueryPerformanceFrequency (&hz);
++      GstCaps *caps = gst_static_caps_get (&ref);
++      gst_buffer_add_reference_timestamp_meta (buffer, caps,
++          gst_util_uint64_scale (dxgi_frame.desktop_time, GST_SECOND, hz.QuadPart),
++          GST_CLOCK_TIME_NONE);
++      gst_caps_unref (caps);
++    }
+     g_atomic_int_set (&self->dxgi_attempt.stage, DXGI_STAGE_DELIVER);
+     if (event_dxgi || !self->dxgi_cadence.previous.desktop_time)
+       self->dxgi_cadence.last_emit = gst_clock_get_time (clock);

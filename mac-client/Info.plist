@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleLocalizations</key><array><string>en</string></array>
+  <key>ATSApplicationFontsPath</key><string>Fonts</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Zet streams video from the camera or capture card you select. Paired computers can also see previews when you enable them.</string>
+  <key>NSCameraUseContinuityCameraDeviceType</key><true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Zet connects to the computer you select on your local network.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Zet shares the screen or window you select. Paired computers can also see previews when you enable them.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>When you share computer audio, Zet streams this Mac's system audio to the connected computer.</string>
+</dict></plist>

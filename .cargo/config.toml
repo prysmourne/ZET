@@ -1,0 +1,3 @@
+[build]
+# Keep QA and distribution executables separate while sharing Cargo intermediates.
+build-dir = "{workspace-root}/target/cargo-build"

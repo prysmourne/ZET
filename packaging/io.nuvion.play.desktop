@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Zet
+Comment=Connect to a PC or share a screen
+Exec=zet
+Icon=io.nuvion.play
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupWMClass=io.nuvion.play

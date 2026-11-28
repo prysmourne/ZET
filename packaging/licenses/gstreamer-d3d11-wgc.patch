@@ -1,0 +1,1503 @@
+--- a/sys/d3d11/gstd3d11screencapturesrc.cpp
++++ b/sys/d3d11/gstd3d11screencapturesrc.cpp
+@@ -67,6 +67,11 @@
+   PROP_CAPTURE_API,
+   PROP_ADAPTER,
+   PROP_WINDOW_CAPTURE_MODE,
++  PROP_WGC_HIGH_RATE_ACTIVE,
++  PROP_WGC_CAPTURE_STATS,
++  PROP_STRICT_CAPTURE_API,
++  PROP_DXGI_CAPTURE_STATS,
++  PROP_DXGI_REFRESH,
+ };
+
+ typedef enum
+@@ -188,6 +193,19 @@
+   gboolean show_cursor;
+   gboolean show_border;
+   GstD3D11ScreenCaptureAPI capture_api;
++  gint wgc_high_rate_active;
++  gboolean strict_capture_api;
++  gboolean dxgi_active;
++  GstD3D11DxgiStats dxgi_stats;
++  gint dxgi_refresh;
++  GstD3D11DxgiAttempt dxgi_attempt;
++  GstD3D11DxgiCadence dxgi_cadence;
++  SRWLOCK capture_stats_lock;
++#ifdef HAVE_WINRT_CAPTURE
++  // Borrowed from capture while active. Serialize property reads against
++  // detaching the pointer before capture destruction, independently of I/O.
++  GstD3D11WgcStats *wgc_stats;
++#endif
+   GstD3D11WindowCaptureMode hwnd_capture_mode;
+   gint adapter;
+
+@@ -411,6 +429,30 @@
+   gst_element_class_set_static_metadata (element_class,
+       "Direct3D11 Screen Capture Source", "Source/Video",
+       "Captures desktop screen", "Seungha Yang <seungha@centricular.com>");
++
++  g_object_class_install_property (gobject_class, PROP_WGC_HIGH_RATE_ACTIVE,
++      g_param_spec_boolean ("wgc-high-rate-active", "WGC high frame rate",
++          "Windows accepted a shorter graphics capture update interval at 60 FPS or higher", FALSE,
++          (GParamFlags) (G_PARAM_READABLE | G_PARAM_STATIC_STRINGS)));
++
++  g_object_class_install_property (gobject_class, PROP_WGC_CAPTURE_STATS,
++      g_param_spec_boxed ("wgc-capture-stats", "WGC capture statistics",
++          "Cumulative capture timings and frame counts for the active WGC source",
++          GST_TYPE_STRUCTURE, (GParamFlags) (G_PARAM_READABLE | G_PARAM_STATIC_STRINGS)));
++
++  g_object_class_install_property (gobject_class, PROP_STRICT_CAPTURE_API,
++      g_param_spec_boolean ("strict-capture-api", "Strict capture API",
++          "Require the selected capture API and an explicit monitor or window",
++          FALSE, (GParamFlags) (G_PARAM_READWRITE | GST_PARAM_MUTABLE_READY |
++              G_PARAM_STATIC_STRINGS)));
++  g_object_class_install_property (gobject_class, PROP_DXGI_REFRESH,
++      g_param_spec_boolean ("dxgi-refresh", "DXGI refresh",
++          "Emit the current image for a keyframe request", FALSE,
++          (GParamFlags) (G_PARAM_WRITABLE | G_PARAM_STATIC_STRINGS)));
++  g_object_class_install_property (gobject_class, PROP_DXGI_CAPTURE_STATS,
++      g_param_spec_boxed ("dxgi-capture-stats", "DXGI capture statistics",
++          "Desktop image changes, pointer updates and repeats for this active source",
++          GST_TYPE_STRUCTURE, (GParamFlags) (G_PARAM_READABLE | G_PARAM_STATIC_STRINGS)));
+
+   caps = gst_d3d11_get_updated_template_caps (&template_caps);
+   gst_element_class_add_pad_template (element_class,
+@@ -452,7 +494,22 @@
+   self->min_latency = GST_CLOCK_TIME_NONE;
+   self->max_latency = GST_CLOCK_TIME_NONE;
+
++  InitializeSRWLock (&self->capture_stats_lock);
+   InitializeCriticalSection (&self->lock);
++}
++
++static void
++gst_d3d11_screen_capture_src_clear_capture (GstD3D11ScreenCaptureSrc * self)
++{
++  {
++    GstD3D11SRWLockGuard lk (&self->capture_stats_lock);
++    self->dxgi_active = FALSE;
++#ifdef HAVE_WINRT_CAPTURE
++    self->wgc_stats = nullptr;
++#endif
++  }
++  gst_clear_object (&self->capture);
++  g_atomic_int_set (&self->wgc_high_rate_active, FALSE);
+ }
+
+ static void
+@@ -460,7 +517,7 @@
+ {
+   GstD3D11ScreenCaptureSrc *self = GST_D3D11_SCREEN_CAPTURE_SRC (object);
+
+-  gst_clear_object (&self->capture);
++  gst_d3d11_screen_capture_src_clear_capture (self);
+   gst_clear_object (&self->device);
+
+   G_OBJECT_CLASS (parent_class)->dispose (object);
+@@ -513,6 +570,12 @@
+       if (self->capture)
+         gst_d3d11_screen_capture_show_border (self->capture, self->show_border);
+       break;
++    case PROP_DXGI_REFRESH:
++      g_atomic_int_set (&self->dxgi_refresh, g_value_get_boolean (value));
++      break;
++    case PROP_STRICT_CAPTURE_API:
++      g_atomic_int_set (&self->strict_capture_api, g_value_get_boolean (value));
++      break;
+     case PROP_CAPTURE_API:
+       self->capture_api = (GstD3D11ScreenCaptureAPI) g_value_get_enum (value);
+       break;
+@@ -571,6 +634,45 @@
+       break;
+     case PROP_WINDOW_CAPTURE_MODE:
+       g_value_set_enum (value, self->hwnd_capture_mode);
++      break;
++    case PROP_STRICT_CAPTURE_API:
++      g_value_set_boolean (value, g_atomic_int_get (&self->strict_capture_api));
++      break;
++    case PROP_DXGI_CAPTURE_STATS:
++    {
++      GstD3D11DxgiStats stats;
++      {
++        GstD3D11SRWLockGuard lk (&self->capture_stats_lock);
++        if (!self->dxgi_active)
++          break;
++        stats = self->dxgi_stats;
++      }
++      static const char *stages[] = {"initial", "buffer-allocation", "duplicate-prepare",
++        "AcquireNextFrame", "texture/metadata", "pointer", "copy", "output-texture", "deliver"};
++      GstStructure *snapshot = gst_d3d11_dxgi_stats_snapshot (&stats);
++      guint polls = (guint) g_atomic_int_get (&self->dxgi_attempt.polls);
++      gst_structure_set (snapshot,
++          "capture-stage", G_TYPE_STRING, stages[g_atomic_int_get (&self->dxgi_attempt.stage)],
++          "acquire-attempts", G_TYPE_UINT, polls,
++          "unseeded-polls", G_TYPE_UINT, (guint) g_atomic_int_get (&self->dxgi_attempt.first_waits),
++          "capture-retries", G_TYPE_UINT, (guint) g_atomic_int_get (&self->dxgi_attempt.recoveries), nullptr);
++      if (g_atomic_int_get (&self->dxgi_attempt.has_hr))
++        gst_structure_set (snapshot, "last-acquire-hr", G_TYPE_UINT,
++            (guint) g_atomic_int_get (&self->dxgi_attempt.hr), nullptr);
++      g_value_take_boxed (value, snapshot);
++      break;
++    }
++    case PROP_WGC_CAPTURE_STATS:
++#ifdef HAVE_WINRT_CAPTURE
++    {
++      GstD3D11SRWLockGuard lk (&self->capture_stats_lock);
++      if (self->wgc_stats)
++        g_value_take_boxed (value, gst_d3d11_wgc_stats_snapshot (self->wgc_stats));
++    }
++#endif
++      break;
++    case PROP_WGC_HIGH_RATE_ACTIVE:
++      g_value_set_boolean (value, g_atomic_int_get (&self->wgc_high_rate_active));
+       break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+@@ -718,6 +820,14 @@
+   }
+
+   gst_video_info_from_caps (&self->video_info, caps);
++#ifdef HAVE_WINRT_CAPTURE
++  if (self->capture && GST_IS_D3D11_WINRT_CAPTURE (self->capture)) {
++    gboolean active = gst_d3d11_winrt_capture_configure_rate (self->capture,
++        GST_VIDEO_INFO_FPS_N (&self->video_info),
++        GST_VIDEO_INFO_FPS_D (&self->video_info));
++    g_atomic_int_set (&self->wgc_high_rate_active, active);
++  }
++#endif
+   gst_base_src_set_blocksize (bsrc, GST_VIDEO_INFO_SIZE (&self->video_info));
+
+   return TRUE;
+@@ -940,6 +1050,14 @@
+   GstD3D11ScreenCaptureAPI capture_api = self->capture_api;
+
+   EnterCriticalSection (&self->lock);
++  if (self->strict_capture_api &&
++      ((!self->window_handle && !monitor) ||
++       (self->window_handle && (monitor || capture_api != GST_D3D11_SCREEN_CAPTURE_API_WGC)))) {
++    LeaveCriticalSection (&self->lock);
++    GST_ELEMENT_ERROR (self, RESOURCE, SETTINGS,
++        ("Strict capture requires an explicit monitor or a WGC window"), (nullptr));
++    return FALSE;
++  }
+   if (self->window_handle) {
+     self->capture_api = GST_D3D11_SCREEN_CAPTURE_API_WGC;
+   } else {
+@@ -954,8 +1072,16 @@
+           &monitor, &adapter, nullptr);
+     }
+
+-    if (FAILED (hr))
++    if (FAILED (hr)) {
++      if (self->strict_capture_api) {
++        LeaveCriticalSection (&self->lock);
++        GST_ELEMENT_ERROR (self, RESOURCE, NOT_FOUND,
++            ("Windows could not find the selected display output (0x%08x)", (guint) hr),
++            (nullptr));
++        return FALSE;
++      }
+       goto error;
++    }
+   }
+
+   if (self->capture_api == GST_D3D11_SCREEN_CAPTURE_API_DXGI) {
+@@ -988,7 +1114,8 @@
+   }
+ #endif
+
+-  if (!capture)
++  if (!capture && (!self->strict_capture_api ||
++          self->capture_api == GST_D3D11_SCREEN_CAPTURE_API_DXGI))
+     capture = gst_d3d11_dxgi_capture_new (self->device, monitor);
+
+   if (!capture)
+@@ -998,12 +1125,17 @@
+   ret = gst_d3d11_screen_capture_prepare (capture);
+   switch (ret) {
+     case GST_D3D11_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR:
++      if (self->strict_capture_api && GST_IS_D3D11_DXGI_CAPTURE (capture) &&
++          FAILED (gst_d3d11_dxgi_capture_duplication_error (capture)))
++        goto error;
++      break;
+     case GST_FLOW_OK:
+       break;
+     case GST_D3D11_SCREEN_CAPTURE_FLOW_UNSUPPORTED:
+ #ifdef HAVE_WINRT_CAPTURE
+       /* Try WinRT capture if DXGI capture does not work */
+-      if (self->capture_api == GST_D3D11_SCREEN_CAPTURE_API_DXGI) {
++      if (!self->strict_capture_api &&
++          self->capture_api == GST_D3D11_SCREEN_CAPTURE_API_DXGI) {
+         self->capture_api = GST_D3D11_SCREEN_CAPTURE_API_WGC;
+         gst_clear_object (&capture);
+         GST_WARNING_OBJECT (self, "DXGI capture is not available");
+@@ -1021,16 +1153,35 @@
+       goto error;
+   }
+
+-  if (self->capture_api == GST_D3D11_SCREEN_CAPTURE_API_DXGI &&
++  if (GST_IS_D3D11_DXGI_CAPTURE (capture) &&
+       !gst_d3d11_screen_capture_prepare_shader (self)) {
+     goto error;
+   }
+
+   self->last_frame_no = -1;
++  self->dxgi_cadence = {};
++  self->dxgi_cadence.pinned = g_atomic_int_get (&self->strict_capture_api) && self->monitor_handle &&
++      GST_IS_D3D11_DXGI_CAPTURE (capture);
++  g_atomic_int_set (&self->dxgi_refresh, FALSE);
++  g_atomic_int_set (&self->dxgi_attempt.stage, DXGI_STAGE_INITIAL);
++  g_atomic_int_set (&self->dxgi_attempt.hr, S_OK);
++  g_atomic_int_set (&self->dxgi_attempt.has_hr, FALSE);
++  g_atomic_int_set (&self->dxgi_attempt.polls, 0);
++  g_atomic_int_set (&self->dxgi_attempt.first_waits, 0);
++  g_atomic_int_set (&self->dxgi_attempt.recoveries, 0);
+   self->min_latency = self->max_latency = GST_CLOCK_TIME_NONE;
+
+   gst_d3d11_screen_capture_show_border (capture, self->show_border);
+   self->capture = capture;
++  {
++    GstD3D11SRWLockGuard lk (&self->capture_stats_lock);
++    self->dxgi_active = GST_IS_D3D11_DXGI_CAPTURE (capture);
++    self->dxgi_stats = {};
++#ifdef HAVE_WINRT_CAPTURE
++    if (GST_IS_D3D11_WINRT_CAPTURE (capture))
++      self->wgc_stats = gst_d3d11_winrt_capture_stats (capture);
++#endif
++  }
+
+   LeaveCriticalSection (&self->lock);
+   if (self->capture_api != capture_api) {
+@@ -1050,6 +1201,25 @@
+
+ error:
+   {
++    if (self->strict_capture_api && capture && GST_IS_D3D11_DXGI_CAPTURE (capture)) {
++      const HRESULT why = gst_d3d11_dxgi_capture_duplication_error (capture);
++      if (FAILED (why)) {
++        const gchar *reason = "driver or display error";
++        switch (why) {
++          case E_ACCESSDENIED: reason = "access to the desktop was denied"; break;
++          case DXGI_ERROR_NOT_CURRENTLY_AVAILABLE: reason = "desktop duplication session limit reached"; break;
++          case DXGI_ERROR_SESSION_DISCONNECTED: reason = "Windows session disconnected"; break;
++          case DXGI_ERROR_NOT_FOUND: reason = "selected display disconnected"; break;
++          case E_INVALIDARG: reason = "invalid output or GPU device"; break;
++        }
++        gst_clear_object (&capture);
++        LeaveCriticalSection (&self->lock);
++        GST_ELEMENT_ERROR (self, RESOURCE, OPEN_READ,
++            ("DXGI Desktop Duplication could not open the selected display: %s (0x%08x)",
++                reason, (guint) why), (nullptr));
++        return FALSE;
++      }
++    }
+     gst_clear_object (&capture);
+     LeaveCriticalSection (&self->lock);
+     GST_ELEMENT_ERROR (self, RESOURCE, NOT_FOUND,
+@@ -1062,6 +1232,14 @@
+
+ unsupported:
+   {
++    if (self->strict_capture_api && capture_api == GST_D3D11_SCREEN_CAPTURE_API_DXGI) {
++      gst_clear_object (&capture);
++      LeaveCriticalSection (&self->lock);
++      GST_ELEMENT_ERROR (self, RESOURCE, OPEN_READ,
++          ("The selected display does not support DXGI Desktop Duplication in its current mode"),
++          (nullptr));
++      return FALSE;
++    }
+     gst_clear_object (&capture);
+     LeaveCriticalSection (&self->lock);
+     GST_ELEMENT_ERROR (self, RESOURCE, OPEN_READ,
+@@ -1092,7 +1270,7 @@
+   GST_D3D11_CLEAR_COM (resource->blend);
+   GST_D3D11_CLEAR_COM (resource->rs);
+
+-  gst_clear_object (&self->capture);
++  gst_d3d11_screen_capture_src_clear_capture (self);
+   gst_clear_object (&self->device);
+
+   return TRUE;
+@@ -1185,18 +1363,24 @@
+   GstBuffer *buffer = NULL;
+   GstBuffer *sysmem_buf = NULL;
+   D3D11_BOX crop_box;
++  guint64 clock_us = 0, pool_us = 0;
++  gint64 stage_start = 0;
++  GstD3D11DxgiFrame dxgi_frame = {};
++  GstClockTime dxgi_retry_at = GST_CLOCK_TIME_NONE;
++  bool dxgi_backoff = false;
++  const bool measure_dxgi = self->dxgi_active;
++  bool event_dxgi = false;
++#ifdef HAVE_WINRT_CAPTURE
++  const bool measure_wgc = self->wgc_stats != nullptr;
++#else
++  const bool measure_wgc = false;
++#endif
+
+   if (!self->capture) {
+     GST_ELEMENT_ERROR (self, RESOURCE, OPEN_READ,
+         ("Couldn't configure capture object"), (nullptr));
+     return GST_FLOW_NOT_NEGOTIATED;
+   }
+-
+-  fps_n = GST_VIDEO_INFO_FPS_N (&self->video_info);
+-  fps_d = GST_VIDEO_INFO_FPS_D (&self->video_info);
+-
+-  if (fps_n <= 0 || fps_d <= 0)
+-    return GST_FLOW_NOT_NEGOTIATED;
+
+   crop_box = gst_d3d11_screen_capture_src_get_crop_box (self);
+   if (crop_box.left != self->crop_box.left ||
+@@ -1211,6 +1395,17 @@
+   }
+
+ again:
++  fps_n = GST_VIDEO_INFO_FPS_N (&self->video_info);
++  fps_d = GST_VIDEO_INFO_FPS_D (&self->video_info);
++
++  if (fps_n <= 0 || fps_d <= 0)
++    return GST_FLOW_NOT_NEGOTIATED;
++
++  const bool prefer_events = gst_d3d11_dxgi_event_rate (fps_n, fps_d);
++
++  if (self->dxgi_cadence.pinned && self->dxgi_cadence.change_rate (fps_n, fps_d))
++    self->last_frame_no = G_MAXUINT64;
++  event_dxgi = self->dxgi_cadence.events (prefer_events);
+   clock = gst_element_get_clock (GST_ELEMENT_CAST (self));
+   if (!clock) {
+     GST_ELEMENT_ERROR (self, RESOURCE, FAILED,
+@@ -1234,16 +1429,22 @@
+   next_frame_no = gst_util_uint64_scale (next_capture_ts,
+       fps_n, GST_SECOND * fps_d);
+
+-  if (next_frame_no == self->last_frame_no) {
++  dxgi_backoff = measure_dxgi && GST_CLOCK_TIME_IS_VALID (dxgi_retry_at) &&
++      next_capture_ts + base_time < dxgi_retry_at;
++  if (dxgi_backoff || (self->last_frame_no != G_MAXUINT64 &&
++      (measure_dxgi ? next_frame_no <= self->last_frame_no : next_frame_no == self->last_frame_no))) {
+     GstClockID id;
+     GstClockReturn clock_ret;
+
+     /* Need to wait for the next frame */
+-    next_frame_no += 1;
++    next_frame_no = dxgi_backoff ?
++        gst_util_uint64_scale_ceil (dxgi_retry_at - base_time, fps_n, GST_SECOND * fps_d) :
++        self->last_frame_no + 1;
+
+     /* Figure out what the next frame time is */
+-    next_capture_ts = gst_util_uint64_scale (next_frame_no,
+-        fps_d * GST_SECOND, fps_n);
++    next_capture_ts = measure_dxgi ?
++        gst_util_uint64_scale_ceil (next_frame_no, fps_d * GST_SECOND, fps_n) :
++        gst_util_uint64_scale (next_frame_no, fps_d * GST_SECOND, fps_n);
+
+     id = gst_clock_new_single_shot_id (GST_ELEMENT_CLOCK (self),
+         next_capture_ts + base_time);
+@@ -1254,7 +1455,11 @@
+
+     GST_LOG_OBJECT (self, "Waiting for next frame time %" GST_TIME_FORMAT,
+         GST_TIME_ARGS (next_capture_ts));
++    if (measure_wgc)
++      stage_start = g_get_monotonic_time ();
+     clock_ret = gst_clock_id_wait (id, NULL);
++    if (measure_wgc)
++      clock_us += g_get_monotonic_time () - stage_start;
+     GST_OBJECT_LOCK (self);
+
+     gst_clock_id_unref (id);
+@@ -1282,9 +1487,13 @@
+     dur = next_frame_ts - next_capture_ts;
+   }
+
+-  self->last_frame_no = next_frame_no;
++  if (!event_dxgi)
++    self->last_frame_no = next_frame_no;
+   GST_OBJECT_UNLOCK (self);
+
++  if (measure_wgc)
++    stage_start = g_get_monotonic_time ();
++  if (measure_dxgi) g_atomic_int_set (&self->dxgi_attempt.stage, DXGI_STAGE_SOURCE_ALLOC);
+   if (!buffer) {
+     if (self->downstream_supports_d3d11) {
+       ret = GST_BASE_SRC_CLASS (parent_class)->alloc (bsrc,
+@@ -1322,24 +1531,44 @@
+     goto error;
+   }
+
++  if (measure_wgc)
++    pool_us += g_get_monotonic_time () - stage_start;
+   texture = (ID3D11Texture2D *) info.data;
+   before_capture = gst_clock_get_time (clock);
+-  ret = gst_d3d11_screen_capture_do_capture (self->capture, self->device,
+-      texture, rtv, &self->resource, &self->crop_box, draw_mouse);
++  if (measure_dxgi) {
++    const bool forced = event_dxgi &&
++        g_atomic_int_compare_and_exchange (&self->dxgi_refresh, TRUE, FALSE);
++    const bool only_updates = event_dxgi && !forced &&
++        !self->dxgi_cadence.heartbeat (before_capture);
++    ret = gst_d3d11_dxgi_capture_with_info (self->capture, self->device,
++        texture, rtv, &self->resource, &self->crop_box, draw_mouse, &dxgi_frame,
++        event_dxgi && !forced ? 8 : 0, only_updates ? &self->dxgi_cadence.previous : nullptr, &self->dxgi_attempt);
++  } else {
++    ret = gst_d3d11_screen_capture_do_capture (self->capture, self->device,
++        texture, rtv, &self->resource, &self->crop_box, draw_mouse);
++  }
+   gst_memory_unmap (mem, &info);
+
+   switch (ret) {
+-    case GST_D3D11_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR:
+-      GST_WARNING_OBJECT (self, "Got expected error, try again");
++    case GST_D3D11_DXGI_FLOW_WAIT_UPDATE:
++      if (!self->dxgi_cadence.previous.desktop_time)
++        g_atomic_int_inc (&self->dxgi_attempt.first_waits);
+       gst_clear_object (&clock);
+       goto again;
++    case GST_D3D11_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR:
+     case GST_D3D11_SCREEN_CAPTURE_FLOW_UNSUPPORTED:
+-      GST_WARNING_OBJECT (self, "Got DXGI_ERROR_UNSUPPORTED error");
+-      unsupported_retry_count--;
+-
+-      if (unsupported_retry_count < 0)
++      if (ret == GST_D3D11_SCREEN_CAPTURE_FLOW_UNSUPPORTED && --unsupported_retry_count < 0)
+         goto error;
+-
++      if (measure_dxgi) {
++        // Reopen the same pinned DXGI output. Keep timed polling after a loss.
++        self->dxgi_cadence.lose_duplication ();
++        self->last_frame_no = next_frame_no;
++        dxgi_retry_at = gst_clock_get_time (clock) + 100 * GST_MSECOND;
++        g_atomic_int_inc (&self->dxgi_attempt.recoveries);
++        GstD3D11SRWLockGuard lk (&self->capture_stats_lock);
++        self->dxgi_stats.event_active = FALSE;
++      }
++      GST_WARNING_OBJECT (self, "Retrying capture, flow %d", ret);
+       gst_clear_object (&clock);
+       goto again;
+     case GST_D3D11_SCREEN_CAPTURE_FLOW_SIZE_CHANGED:
+@@ -1378,6 +1607,24 @@
+     sysmem_buf = nullptr;
+   }
+
++  if (measure_dxgi) {
++    g_atomic_int_set (&self->dxgi_attempt.stage, DXGI_STAGE_DELIVER);
++    if (event_dxgi || !self->dxgi_cadence.previous.desktop_time)
++      self->dxgi_cadence.last_emit = gst_clock_get_time (clock);
++    self->dxgi_cadence.previous = dxgi_frame;
++    if (event_dxgi) {
++      next_capture_ts = self->dxgi_cadence.last_emit - base_time;
++      self->last_frame_no = GstD3D11DxgiCadence::emitted_slot (next_frame_no, next_capture_ts, fps_n, fps_d);
++      dur = gst_util_uint64_scale_int (GST_SECOND, fps_d, fps_n);
++    }
++    GstD3D11SRWLockGuard lk (&self->capture_stats_lock);
++    self->dxgi_stats.event_active = event_dxgi;
++    gst_d3d11_dxgi_stats_delivered (&self->dxgi_stats, &dxgi_frame, draw_mouse);
++  }
++#ifdef HAVE_WINRT_CAPTURE
++  if (measure_wgc)
++    gst_d3d11_wgc_stats_frame_delivered (self->wgc_stats, clock_us, pool_us);
++#endif
+   GST_BUFFER_DTS (buffer) = GST_CLOCK_TIME_NONE;
+   GST_BUFFER_PTS (buffer) = next_capture_ts;
+   GST_BUFFER_DURATION (buffer) = dur;
+--- a/sys/d3d11/gstd3d11winrtcapture.h
++++ b/sys/d3d11/gstd3d11winrtcapture.h
+@@ -38,5 +38,15 @@
+                                                      HWND window_handle,
+                                                      gboolean client_only);
+
++gboolean                gst_d3d11_winrt_capture_configure_rate (GstD3D11ScreenCapture * capture,
++                                                               gint fps_n, gint fps_d);
++
++typedef struct _GstD3D11WgcStats GstD3D11WgcStats;
++
++GstD3D11WgcStats *      gst_d3d11_winrt_capture_stats (GstD3D11ScreenCapture * capture);
++GstStructure *          gst_d3d11_wgc_stats_snapshot (GstD3D11WgcStats * stats);
++void                    gst_d3d11_wgc_stats_frame_delivered (GstD3D11WgcStats * stats,
++                                                            guint64 clock_us, guint64 pool_us);
++
+ G_END_DECLS
+
+--- a/sys/d3d11/gstd3d11winrtcapture.cpp
++++ b/sys/d3d11/gstd3d11winrtcapture.cpp
+@@ -40,7 +40,9 @@
+ #include <string.h>
+ #include <dwmapi.h>
+
++#include <atomic>
+ #include <wrl.h>
++#include <wrl/wrappers/corewrappers.h>
+
+ #ifdef HAVE_WINMM
+ #include <mmsystem.h>
+@@ -120,10 +122,116 @@
+   } \
+ } G_STMT_END
+
++using FrameArrivedHandler =
++    ITypedEventHandler<Direct3D11CaptureFramePool *, IInspectable *>;
++static constexpr int frame_pool_size = 2;
++
++struct WgcFrameTotals
++{
++  guint64 frames = 0, superseded = 0;
++  guint64 clock_us = 0, pool_us = 0, wait_us = 0;
++  guint64 device_lock_us = 0, copy_submit_us = 0;
++  guint64 frame_age_us = 0, age_samples = 0;
++};
++
++struct _GstD3D11WgcStats
++{
++  std::atomic<guint64> arrivals { 0 };
++  // One streaming thread accumulates timings (including retries). Publish a
++  // complete frame at once; the observer never needs the capture/device lock.
++  WgcFrameTotals running;
++  WgcFrameTotals published;
++  SRWLOCK lock = SRWLOCK_INIT;
++};
++
++void
++gst_d3d11_wgc_stats_frame_delivered (GstD3D11WgcStats * stats,
++    guint64 clock_us, guint64 pool_us)
++{
++  auto &r = stats->running;
++  ++r.frames;
++  r.clock_us += clock_us;
++  r.pool_us += pool_us;
++  GstD3D11SRWLockGuard lk (&stats->lock);
++  stats->published = r;
++}
++
++GstStructure *
++gst_d3d11_wgc_stats_snapshot (GstD3D11WgcStats * stats)
++{
++  WgcFrameTotals r;
++  guint64 arrivals;
++  {
++    GstD3D11SRWLockGuard lk (&stats->lock);
++    r = stats->published;
++    arrivals = stats->arrivals.load (std::memory_order_relaxed);
++  }
++  return gst_structure_new ("wgc-capture-stats",
++      "arrivals", G_TYPE_UINT64, arrivals,
++      "frames", G_TYPE_UINT64, r.frames,
++      "superseded", G_TYPE_UINT64, r.superseded,
++      "clock-us", G_TYPE_UINT64, r.clock_us,
++      "pool-us", G_TYPE_UINT64, r.pool_us,
++      "wait-us", G_TYPE_UINT64, r.wait_us,
++      "device-lock-us", G_TYPE_UINT64, r.device_lock_us,
++      "copy-submit-us", G_TYPE_UINT64, r.copy_submit_us,
++      "frame-age-us", G_TYPE_UINT64, r.frame_age_us,
++      "age-samples", G_TYPE_UINT64, r.age_samples, nullptr);
++}
++
++// WinRT can finish a callback after revocation. Keep its counter and event
++// on the handler so that it never touches a destroyed capture object.
++class FrameArrival final : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
++    FrameArrivedHandler, FtmBase>
++{
++public:
++  Wrappers::Event event;
++  GstD3D11WgcStats stats;
++
++  HRESULT RuntimeClassInitialize ()
++  {
++    event.Attach (CreateEventW (nullptr, FALSE, FALSE, nullptr));
++    return event.IsValid () ? S_OK : HRESULT_FROM_WIN32 (GetLastError ());
++  }
++
++  STDMETHODIMP Invoke (IDirect3D11CaptureFramePool *, IInspectable *) override
++  {
++    stats.arrivals.fetch_add (1, std::memory_order_relaxed);
++    return SetEvent (event.Get ()) ? S_OK : HRESULT_FROM_WIN32 (GetLastError ());
++  }
++};
++
++struct CaptureFrame
++{
++  ComPtr<IDirect3D11CaptureFrame> value;
++
++  ~CaptureFrame () { CLOSE_COM (value); }
++
++  HRESULT ReadLatest (IDirect3D11CaptureFramePool *pool, guint64 &superseded)
++  {
++    HRESULT hr = pool->TryGetNextFrame (&value);
++    if (FAILED (hr) || !value)
++      return hr;
++
++    // Both buffers may be ready after a slow encode or a missed capture tick.
++    // The older frame is still checked out, so there can be at most one newer.
++    ComPtr<IDirect3D11CaptureFrame> newer;
++    hr = pool->TryGetNextFrame (&newer);
++    if (SUCCEEDED (hr) && newer) {
++      CLOSE_COM (value);
++      value.Swap (newer);
++      ++superseded;
++    }
++    return hr;
++  }
++};
++
+ struct GstD3D11WinRTCaptureInner
+ {
+   ~GstD3D11WinRTCaptureInner()
+   {
++    if (subscribed)
++      pool->remove_FrameArrived (arrival_token);
+     CLOSE_COM (session);
+     CLOSE_COM (pool);
+     CLOSE_COM (item);
+@@ -143,6 +251,112 @@
+   ComPtr < IGraphicsCaptureItem > item;
+   ComPtr < IDirect3D11CaptureFramePool > pool;
+   ComPtr < IGraphicsCaptureSession > session;
++  ComPtr<FrameArrival> arrival;
++  EventRegistrationToken arrival_token = {};
++  bool subscribed = false;
++
++  HRESULT WatchFrames ()
++  {
++    HRESULT hr = MakeAndInitialize<FrameArrival> (&arrival);
++    if (FAILED (hr))
++      return hr;
++    hr = pool->add_FrameArrived (arrival.Get (), &arrival_token);
++    subscribed = SUCCEEDED (hr);
++    return hr;
++  }
++
++  HRESULT ResizePool (CaptureFrame &acquired, SizeInt32 size)
++  {
++    CLOSE_COM (acquired.value);
++    return pool->Recreate (d3d_device.Get (),
++        DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized,
++        frame_pool_size, size);
++  }
++
++  // SystemRelativeTime is the compositor's QPC timestamp in 100 ns units.
++  // Do not subtract a pipeline running-time or a wall clock from that value.
++  static bool FrameAge (IDirect3D11CaptureFrame *frame, guint64 now_100ns,
++      guint64 &age_us)
++  {
++    TimeSpan presented;
++    if (FAILED (frame->get_SystemRelativeTime (&presented)) ||
++        presented.Duration <= 0 || (guint64) presented.Duration > now_100ns)
++      return false;
++    age_us = (now_100ns - (guint64) presented.Duration) / 10;
++    return true;
++  }
++
++  static bool MeasureAge (IDirect3D11CaptureFrame *frame, guint64 &age_us)
++  {
++    static const gint64 frequency = [] {
++      LARGE_INTEGER f = {};
++      QueryPerformanceFrequency (&f);
++      return f.QuadPart;
++    } ();
++    LARGE_INTEGER now;
++    return frequency > 0 && QueryPerformanceCounter (&now) && now.QuadPart >= 0 &&
++        FrameAge (frame, gst_util_uint64_scale (now.QuadPart, 10000000,
++                frequency), age_us);
++  }
++
++  // Called with the capture lock held. Both flags are protected by that lock.
++  HRESULT WaitForFrame (CaptureFrame &frame, CRITICAL_SECTION *lock,
++      const gboolean &flushing)
++  {
++    auto &timings = arrival->stats.running;
++    gint64 started = g_get_monotonic_time ();
++    ULONGLONG deadline = GetTickCount64 () + 5000;
++    HRESULT hr;
++    do {
++      hr = frame.ReadLatest (pool.Get (), timings.superseded);
++      if (FAILED (hr) || frame.value)
++        break;
++
++      ULONGLONG now = GetTickCount64 ();
++      if (now >= deadline)
++        break;
++      // Auto-reset retains a notification arriving between the empty read and
++      // wait. Closing the window and flushing the pipeline also signal it.
++      LeaveCriticalSection (lock);
++      DWORD wait = WaitForSingleObject (arrival->event.Get (),
++          static_cast<DWORD> (deadline - now));
++      hr = wait == WAIT_FAILED ? HRESULT_FROM_WIN32 (GetLastError ()) : S_OK;
++      EnterCriticalSection (lock);
++      if (FAILED (hr))
++        break;
++    } while (!closed && !flushing);
++    timings.wait_us += g_get_monotonic_time () - started;
++    return hr;
++  }
++
++  bool high_rate = false;
++  TimeSpan default_interval = {};
++
++  bool ConfigureRate (gint fps_n, gint fps_d)
++  {
++    bool high = fps_d > 0 && fps_n >= 60 * (gint64) fps_d;
++    if (high == high_rate)
++      return high_rate;
++
++    ComPtr<IGraphicsCaptureSession5> session5;
++    if (FAILED (session.As (&session5)))
++      return false;  // Older Windows has no per-session update interval.
++
++    if (high && FAILED (session5->get_MinUpdateInterval (&default_interval)))
++      return high_rate;
++
++    // WGC's default on Windows 11 24H2 is about 60 Hz. A nonzero 1 ms
++    // interval leaves headroom between unsynchronised capture and display
++    // ticks. The source clock still enforces the negotiated framerate.
++    TimeSpan interval = high ? TimeSpan { 10000 } : default_interval;
++    HRESULT hr = session5->put_MinUpdateInterval (interval);
++    if (SUCCEEDED (hr))
++      high_rate = high;
++    else
++      GST_WARNING ("WGC refused the frame update interval (0x%08x)", (guint) hr);
++
++    return high_rate;
++  }
+
+   bool closed = false;
+ };
+@@ -238,7 +452,6 @@
+
+   CRITICAL_SECTION lock;
+   CONDITION_VARIABLE cond;
+-  LARGE_INTEGER frequency;
+
+   HMONITOR monitor_handle;
+   HWND window_handle;
+@@ -521,9 +734,15 @@
+
+   hr = pool_statics2->CreateFreeThreaded (inner->d3d_device.Get (),
+       DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+-      1, self->pool_size, &inner->pool);
++      frame_pool_size, self->pool_size, &inner->pool);
+   if (!gst_d3d11_result (hr, self->device)) {
+     GST_ERROR_OBJECT (self, "Could not setup pool");
++    goto error;
++  }
++
++  hr = inner->WatchFrames ();
++  if (!gst_d3d11_result (hr, self->device)) {
++    GST_ERROR_OBJECT (self, "Could not subscribe to WGC FrameArrived");
+     goto error;
+   }
+
+@@ -577,9 +796,10 @@
+     self = GST_D3D11_WINRT_CAPTURE (handle);
+     GST_INFO_OBJECT (self, "Target window got closed");
+     GstD3D11CSLockGuard lk (&self->lock);
+-    if (self->inner)
++    if (self->inner) {
+       self->inner->closed = true;
+-    WakeAllConditionVariable (&self->cond);
++      SetEvent (self->inner->arrival->event.Get ());
++    }
+
+     return 0;
+   }
+@@ -685,15 +905,13 @@
+
+     resolution = MIN (MAX (time_caps.wPeriodMin, 1), time_caps.wPeriodMax);
+
+-    if (timeBeginPeriod (resolution) != TIMERR_NOERROR)
++    if (timeBeginPeriod (resolution) == TIMERR_NOERROR)
+       timer_res = resolution;
+   }
+ #endif
+
+   winrt_vtable.SetThreadDpiAwarenessContext
+       (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+-
+-  QueryPerformanceFrequency (&self->frequency);
+
+   winrt_vtable.RoInitialize (RO_INIT_MULTITHREADED);
+   g_main_context_push_thread_default (self->context);
+@@ -798,7 +1016,8 @@
+   GstD3D11CSLockGuard lk (&self->lock);
+
+   self->flushing = TRUE;
+-  WakeAllConditionVariable (&self->cond);
++  if (self->inner)
++    SetEvent (self->inner->arrival->event.Get ());
+
+   return TRUE;
+ }
+@@ -810,7 +1029,6 @@
+   GstD3D11CSLockGuard lk (&self->lock);
+
+   self->flushing = FALSE;
+-  WakeAllConditionVariable (&self->cond);
+
+   return TRUE;
+ }
+@@ -830,6 +1048,21 @@
+     if (session3)
+       session3->put_IsBorderRequired (self->show_border);
+   }
++}
++
++gboolean
++gst_d3d11_winrt_capture_configure_rate (GstD3D11ScreenCapture * capture,
++    gint fps_n, gint fps_d)
++{
++  GstD3D11WinRTCapture *self = GST_D3D11_WINRT_CAPTURE (capture);
++  GstD3D11CSLockGuard lk (&self->lock);
++  return self->inner->ConfigureRate (fps_n, fps_d);
++}
++
++GstD3D11WgcStats *
++gst_d3d11_winrt_capture_stats (GstD3D11ScreenCapture * capture)
++{
++  return &GST_D3D11_WINRT_CAPTURE (capture)->inner->arrival->stats;
+ }
+
+ static GstFlowReturn
+@@ -840,25 +1073,28 @@
+ {
+   GstD3D11WinRTCapture *self = GST_D3D11_WINRT_CAPTURE (capture);
+   GstD3D11WinRTCaptureInner *inner = self->inner;
+-  ComPtr < IDirect3D11CaptureFrame > frame;
++  CaptureFrame acquired;
++  auto &frame = acquired.value;
+   ComPtr < IDirect3DSurface > surface;
+   ComPtr < IDirect3DDxgiInterfaceAccess > access;
+   ComPtr < ID3D11Texture2D > captured_texture;
+   ID3D11DeviceContext *context_handle;
+   SizeInt32 size;
+   HRESULT hr;
+-  LARGE_INTEGER now;
+-  LONGLONG timeout;
+   D3D11_TEXTURE2D_DESC desc;
+   gboolean size_changed = FALSE;
+   D3D11_BOX box = *crop_box;
++  auto &timings = inner->arrival->stats.running;
++  gint64 stage_start, copy_start;
++  guint64 age_us = 0;
++  bool age_valid;
+
+   GstD3D11CSLockGuard lk (&self->lock);
+ again:
+-  frame = nullptr;
+   surface = nullptr;
+   access = nullptr;
+   captured_texture = nullptr;
++  CLOSE_COM (frame);
+
+   if (inner->closed) {
+     GST_ERROR_OBJECT (self, "Item was closed");
+@@ -884,23 +1120,11 @@
+     }
+   }
+
+-  /* Magic number 5 sec timeout */
+-  QueryPerformanceCounter (&now);
+-  timeout = now.QuadPart + 5 * self->frequency.QuadPart;
+-
+-  do {
+-    hr = inner->pool->TryGetNextFrame (&frame);
+-    if (frame)
+-      break;
+-
+-    if (!gst_d3d11_result (hr, self->device)) {
+-      GST_ERROR_OBJECT (self, "Could not capture frame");
+-      return GST_FLOW_ERROR;
+-    }
+-
+-    SleepConditionVariableCS (&self->cond, &self->lock, 1);
+-    QueryPerformanceCounter (&now);
+-  } while (!inner->closed && !self->flushing && now.QuadPart < timeout);
++  hr = inner->WaitForFrame (acquired, &self->lock, self->flushing);
++  if (!gst_d3d11_result (hr, self->device)) {
++    GST_ERROR_OBJECT (self, "Could not capture frame");
++    return GST_FLOW_ERROR;
++  }
+
+   if (self->flushing) {
+     GST_INFO_OBJECT (self, "We are flushing");
+@@ -917,6 +1141,7 @@
+     return GST_D3D11_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR;
+   }
+
++  age_valid = inner->MeasureAge (frame.Get (), age_us);
+   hr = frame->get_ContentSize (&size);
+   if (!gst_d3d11_result (hr, self->device)) {
+     GST_ERROR_OBJECT (self, "Could not get content size");
+@@ -928,10 +1153,7 @@
+     GST_DEBUG_OBJECT (self, "Size changed %dx%d -> %dx%d",
+         self->pool_size.Width, self->pool_size.Height, size.Width, size.Height);
+     self->pool_size = size;
+-    frame = nullptr;
+-    hr = inner->pool->Recreate (inner->d3d_device.Get (),
+-        DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+-        1, self->pool_size);
++    hr = inner->ResizePool (acquired, self->pool_size);
+     if (!gst_d3d11_result (hr, self->device)) {
+       GST_ERROR_OBJECT (self, "Could not recreate");
+       return GST_FLOW_ERROR;
+@@ -968,7 +1190,7 @@
+     self->height = desc.Height;
+     if (!self->window_handle || !self->client_only) {
+       self->capture_width = self->width;
+-      self->capture_height = self->capture_height;
++      self->capture_height = self->height;
+     }
+
+     size_changed = TRUE;
+@@ -1043,9 +1265,19 @@
+     return GST_D3D11_SCREEN_CAPTURE_FLOW_SIZE_CHANGED;
+
+   context_handle = gst_d3d11_device_get_device_context_handle (self->device);
+-  GstD3D11DeviceLockGuard device_lk (self->device);
+-  context_handle->CopySubresourceRegion (texture, 0, 0, 0, 0,
+-      captured_texture.Get (), 0, &box);
++  stage_start = g_get_monotonic_time ();
++  {
++    GstD3D11DeviceLockGuard device_lk (self->device);
++    copy_start = g_get_monotonic_time ();
++    context_handle->CopySubresourceRegion (texture, 0, 0, 0, 0,
++        captured_texture.Get (), 0, &box);
++    timings.copy_submit_us += g_get_monotonic_time () - copy_start;
++  }
++  timings.device_lock_us += copy_start - stage_start;
++  if (age_valid) {
++    timings.frame_age_us += age_us;
++    ++timings.age_samples;
++  }
+
+   return GST_FLOW_OK;
+ }
+--- a/sys/d3d11/gstd3d11dxgicapture.h
++++ b/sys/d3d11/gstd3d11dxgicapture.h
+@@ -24,6 +24,7 @@
+ #include <gst/video/video.h>
+ #include <gst/d3d11/gstd3d11.h>
+ #include "gstd3d11screencapture.h"
++#include <dxgi1_2.h>
+
+ G_BEGIN_DECLS
+
+@@ -34,5 +35,102 @@
+ GstD3D11ScreenCapture * gst_d3d11_dxgi_capture_new (GstD3D11Device * device,
+                                                     HMONITOR monitor_handle);
+
++// Last timestamps in the shared duplication image, plus this poll's result.
++// A zero desktop timestamp means no desktop surface has been initialized yet.
++struct GstD3D11DxgiFrame
++{
++  gint64 desktop_time, pointer_time;
++  guint accumulated;
++  gboolean acquired_desktop, timeout, masked;
++
++  bool changed_since (const GstD3D11DxgiFrame &previous, gboolean draw_mouse) const {
++    return desktop_time != previous.desktop_time || (draw_mouse && pointer_time != previous.pointer_time);
++  }
++};
++
++// Each source seeds by polling before it can wait for updates. Losing the
++// duplicator discards that timeline and keeps that source polling until restart.
++struct GstD3D11DxgiCadence
++{
++  GstD3D11DxgiFrame previous;
++  GstClockTime last_emit;
++  bool pinned, fallback;
++  gint rate_n, rate_d;
++
++  // FPS negotiation and sampling share the streaming thread; stored slot
++  // indices only belong to the framerate that produced them.
++  bool change_rate (gint n, gint d) {
++    if (n == rate_n && d == rate_d)
++      return false;
++    const bool changed = rate_d && (gint64) rate_n * d != (gint64) n * rate_d;
++    rate_n = n;
++    rate_d = d;
++    return changed;
++  }
++
++  bool events (bool eligible) const { return pinned && eligible && previous.desktop_time && !fallback; }
++  bool heartbeat (GstClockTime now) const { return now < last_emit || now - last_emit >= 250 * GST_MSECOND; }
++  static guint64 emitted_slot (guint64 scheduled, GstClockTime actual, gint n, gint d) {
++    // A waited frame can land in a later time slot. Consume it before the next acquisition.
++    const guint64 slot = gst_util_uint64_scale (actual, n, GST_SECOND * d);
++    return MAX (scheduled, slot);
++  }
++  void lose_duplication () { previous = {}; fallback = true; }
++};
++
++// The 120 FPS RTX run gained fresh pictures but queued work inside the encoder.
++// Use the verified lower-rate range, including NTSC-derived frame rates.
++static inline bool
++gst_d3d11_dxgi_event_rate (gint n, gint d)
++{
++  return d > 0 && (gint64) n * 1001 >= (gint64) d * 30000 && n <= (gint64) d * 60;
++}
++
++// Each src observes its own output, even when several srcs share one DXGI
++// duplication object for the monitor (a Windows per-process restriction).
++struct GstD3D11DxgiStats
++{
++  gint64 last_desktop, last_pointer;
++  guint64 frames, desktop_frames, cursor_only, repeats, timeouts;
++  guint64 acquired_desktop, accumulated, coalesced, masked;
++  gboolean event_active;
++};
++
++#define GST_D3D11_DXGI_FLOW_WAIT_UPDATE GST_FLOW_CUSTOM_SUCCESS_2
++
++// Updated without taking the D3D device lock so startup timeouts can be inspected.
++struct GstD3D11DxgiAttempt { gint stage, hr, has_hr, polls, first_waits, recoveries; };
++enum { DXGI_STAGE_INITIAL, DXGI_STAGE_SOURCE_ALLOC, DXGI_STAGE_PREPARE, DXGI_STAGE_ACQUIRE,
++  DXGI_STAGE_TEXTURE, DXGI_STAGE_POINTER, DXGI_STAGE_COPY, DXGI_STAGE_OUTPUT, DXGI_STAGE_DELIVER };
++GstFlowReturn gst_d3d11_dxgi_capture_with_info (GstD3D11ScreenCapture * capture,
++    GstD3D11Device * device, ID3D11Texture2D * texture,
++    ID3D11RenderTargetView * rtv, ShaderResource * resource, D3D11_BOX * crop_box,
++    gboolean draw_mouse, GstD3D11DxgiFrame * frame, guint wait_ms = 0,
++    const GstD3D11DxgiFrame * previous = nullptr, GstD3D11DxgiAttempt * attempt = nullptr);
++HRESULT gst_d3d11_dxgi_capture_duplication_error (GstD3D11ScreenCapture * capture);
++
++GstFlowReturn gst_d3d11_dxgi_observe_poll (GstD3D11DxgiFrame * image,
++    const DXGI_OUTDUPL_FRAME_INFO * info, GstD3D11DxgiFrame * frame);
++void gst_d3d11_dxgi_stats_delivered (GstD3D11DxgiStats * stats,
++    const GstD3D11DxgiFrame * frame, gboolean draw_mouse);
++GstStructure * gst_d3d11_dxgi_stats_snapshot (const GstD3D11DxgiStats * stats);
++
+ G_END_DECLS
+
++
++// An acquired frame is a separate DXGI resource lease from the COM reference
++// to its texture. Release it once on all metadata, pointer and GPU error paths.
++template <typename Duplication>
++struct GstD3D11DxgiFrameLease
++{
++  Duplication *owner = nullptr;
++  GstD3D11DxgiFrameLease () = default;
++  GstD3D11DxgiFrameLease (const GstD3D11DxgiFrameLease &) = delete;
++  GstD3D11DxgiFrameLease & operator= (const GstD3D11DxgiFrameLease &) = delete;
++  ~GstD3D11DxgiFrameLease () { if (owner) owner->ReleaseFrame (); }
++  HRESULT release () {
++    auto *dupl = owner;
++    owner = nullptr;
++    return dupl->ReleaseFrame ();
++  }
++};
+--- a/sys/d3d11/gstd3d11dxgicapture.cpp
++++ b/sys/d3d11/gstd3d11dxgicapture.cpp
+@@ -206,7 +206,7 @@
+     if (vertex_buffer_)
+       delete[] vertex_buffer_;
+
+-    if (keyed_mutex_) {
++    if (owns_key_) {
+       keyed_mutex_->ReleaseSync (0);
+       keyed_mutex_ = nullptr;
+     }
+@@ -215,7 +215,7 @@
+   }
+
+   GstFlowReturn
+-  Init (GstD3D11Device * device, HMONITOR monitor)
++  Init (GstD3D11Device * device, HMONITOR monitor, IDXGIOutput * output, HRESULT &duplicate_hr)
+   {
+     GstFlowReturn ret;
+     ID3D11Device *device_handle;
+@@ -225,7 +225,7 @@
+     if (!InitShader (device))
+       return GST_FLOW_ERROR;
+
+-    ret = InitDupl (device, monitor);
++    ret = InitDupl (device, monitor, output, duplicate_hr);
+     if (ret != GST_FLOW_OK)
+       return ret;
+
+@@ -261,65 +261,78 @@
+       return GST_FLOW_ERROR;
+     }
+
+-    hr = keyed_mutex_->AcquireSync (0, INFINITE);
++    hr = keyed_mutex_->AcquireSync (0, 100);
+     if (hr != S_OK) {
+-      GST_ERROR_OBJECT (device, "Couldn't acquire sync");
++      duplicate_hr = hr > 0 ? HRESULT_FROM_WIN32 (hr) : hr;
++      GST_ERROR_OBJECT (device, "Couldn't acquire sync, hr 0x%08x", (guint) hr);
+       keyed_mutex_ = nullptr;
+       shared_texture_ = nullptr;
+       return GST_FLOW_ERROR;
+     }
+
++    owns_key_ = true;
+     device_ = (GstD3D11Device *) gst_object_ref (device);
+
+     return GST_FLOW_OK;
+   }
+
+   GstFlowReturn
+-  Capture ()
++  Capture (GstD3D11DxgiFrame &frame, guint wait_ms, GstD3D11DxgiAttempt *attempt)
+   {
+     GstFlowReturn ret;
+     bool timeout = false;
++    GstD3D11DxgiFrameLease<IDXGIOutputDuplication> lease;
+     ComPtr<ID3D11Texture2D> texture;
+     UINT move_count, dirty_count;
+     DXGI_OUTDUPL_FRAME_INFO frame_info;
+
+     GST_TRACE ("Capturing");
+-    ret = GetFrame (&texture, &move_count, &dirty_count, &frame_info, &timeout);
++    ret = GetFrame (&texture, &move_count, &dirty_count, &frame_info, &timeout, lease, wait_ms, attempt);
+     if (ret != GST_FLOW_OK)
+       return ret;
+
+     /* Nothing updated */
+     if (timeout) {
+       GST_TRACE ("timeout");
+-      return GST_FLOW_OK;
++      return gst_d3d11_dxgi_observe_poll (&last_image_, nullptr, &frame);
+     }
+
+     GST_TRACE ("Getting mouse pointer info");
++    if (attempt) g_atomic_int_set (&attempt->stage, DXGI_STAGE_POINTER);
+     ret = GetMouse (&ptr_info_, &frame_info);
+     if (ret != GST_FLOW_OK) {
+       GST_WARNING ("Couldn't get mouse pointer info");
+-      dupl_->ReleaseFrame ();
+       return ret;
+     }
+
+-    ret = ProcessFrame (texture.Get(), shared_texture_.Get(),
+-        &output_desc_, move_count, dirty_count, &frame_info);
++    if (attempt) g_atomic_int_set (&attempt->stage, DXGI_STAGE_COPY);
++    const bool present = frame_info.LastPresentTime.QuadPart != 0;
++    if (present && (!last_image_.desktop_time || (!move_count && !dirty_count))) {
++      // The first desktop update must seed the whole texture. A later
++      // desktop present without rectangles also carries a complete image.
++      // CopyDirty handles rotation in both cases.
++      D3D11_TEXTURE2D_DESC desc;
++      texture->GetDesc (&desc);
++      RECT full = { 0, 0, (LONG) desc.Width, (LONG) desc.Height };
++      ret = CopyDirty (texture.Get (), shared_texture_.Get (), &full, 1, &output_desc_);
++    } else {
++      ret = ProcessFrame (texture.Get(), shared_texture_.Get(),
++          &output_desc_, move_count, dirty_count, &frame_info);
++    }
+
+     if (ret != GST_FLOW_OK) {
+-      dupl_->ReleaseFrame ();
+       GST_WARNING ("Couldn't process frame");
+       return ret;
+     }
+
+-    HRESULT hr = dupl_->ReleaseFrame ();
++    HRESULT hr = lease.release ();
+     if (!gst_d3d11_result (hr, device_)) {
+       GST_WARNING ("Couldn't release frame");
+       return gst_d3d11_dxgi_capture_return_from_hr (nullptr, hr, FrameInfoExpectedErrors);
+     }
+
+     GST_TRACE ("Capture done");
+-
+-    return GST_FLOW_OK;
++    return gst_d3d11_dxgi_observe_poll (&last_image_, &frame_info, &frame);
+   }
+
+   bool
+@@ -556,16 +569,26 @@
+         return GST_FLOW_ERROR;
+
+       /* release sync from our device, and acquire for other device */
+-      keyed_mutex_->ReleaseSync (0);
+-      other_keyed_mutex->AcquireSync (0, INFINITE);
++      hr = keyed_mutex_->ReleaseSync (0);
++      owns_key_ = false;
++      if (hr != S_OK)
++        return key_failed (hr);
++      hr = other_keyed_mutex->AcquireSync (0, 100);
++      if (hr != S_OK)
++        return key_failed (hr);
+     }
+
+     context_handle->CopySubresourceRegion (texture, 0, 0, 0, 0,
+         tex.Get(), 0, cropBox);
+
+     if (other_keyed_mutex) {
+-      other_keyed_mutex->ReleaseSync (0);
+-      keyed_mutex_->AcquireSync (0, INFINITE);
++      hr = other_keyed_mutex->ReleaseSync (0);
++      if (hr != S_OK)
++        return key_failed (hr);
++      hr = keyed_mutex_->AcquireSync (0, 100);
++      if (hr != S_OK)
++        return key_failed (hr);
++      owns_key_ = true;
+     }
+
+     return GST_FLOW_OK;
+@@ -579,6 +602,15 @@
+   }
+
+ private:
++  static GstFlowReturn
++  key_failed (HRESULT hr)
++  {
++    GST_WARNING ("Shared capture texture lost exclusive access, hr 0x%08x", (guint) hr);
++    // WAIT_TIMEOUT and WAIT_ABANDONED are positive, not FAILED HRESULTs.
++    // Discard this texture and both devices' views before another attempt.
++    return GST_D3D11_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR;
++  }
++
+   /* This method is not expected to be failed unless un-recoverable error case */
+   bool
+   InitShader (GstD3D11Device * device)
+@@ -627,23 +659,23 @@
+
+   /* Maybe returning expected error code depending on desktop status */
+   GstFlowReturn
+-  InitDupl (GstD3D11Device * device, HMONITOR monitor)
++  InitDupl (GstD3D11Device * device, HMONITOR monitor, IDXGIOutput * output, HRESULT &duplicate_hr)
+   {
+     ComPtr<ID3D11Device> d3d11_device;
+-    ComPtr<IDXGIAdapter1> adapter;
+-    ComPtr<IDXGIOutput> output;
++    DXGI_OUTPUT_DESC desc = {};
+     ComPtr<IDXGIOutput1> output1;
+
+     d3d11_device = gst_d3d11_device_get_device_handle (device);
+
+-    HRESULT hr = gst_d3d11_screen_capture_find_output_for_monitor (monitor,
+-        &adapter, &output);
+-    if (!gst_d3d11_result (hr, device)) {
+-      GST_ERROR ("Couldn't get adapter and output for monitor");
++    // The original IDXGIOutput is kept alive across ACCESS_LOST. A recycled
++    // HMONITOR must never redirect a running share to a different output.
++    HRESULT hr = output->GetDesc (&desc);
++    if (FAILED (hr) || !desc.AttachedToDesktop || desc.Monitor != monitor) {
++      duplicate_hr = FAILED (hr) ? hr : DXGI_ERROR_NOT_FOUND;
+       return GST_FLOW_ERROR;
+     }
+
+-    hr = output.As (&output1);
++    hr = output->QueryInterface (IID_PPV_ARGS (&output1));
+     if (!gst_d3d11_result (hr, device)) {
+       GST_ERROR ("Couldn't get IDXGIOutput1 interface, hr 0x%x", (guint) hr);
+       return GST_FLOW_ERROR;
+@@ -661,7 +693,7 @@
+     }
+
+     /* FIXME: Use DuplicateOutput1 to avoid potentail color conversion */
+-    hr = output1->DuplicateOutput(d3d11_device.Get(), &dupl_);
++    hr = duplicate_hr = output1->DuplicateOutput(d3d11_device.Get(), &dupl_);
+     if (!gst_d3d11_result (hr, device)) {
+       if (hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) {
+         GST_ERROR ("Hit the max allowed number of Desktop Duplication session");
+@@ -741,20 +773,39 @@
+
+   GstFlowReturn
+   GetFrame (ID3D11Texture2D ** texture, UINT * move_count, UINT * dirty_count,
+-      DXGI_OUTDUPL_FRAME_INFO * frame_info, bool* timeout)
++      DXGI_OUTDUPL_FRAME_INFO * frame_info, bool* timeout,
++      GstD3D11DxgiFrameLease<IDXGIOutputDuplication> &lease, UINT wait_ms, GstD3D11DxgiAttempt *attempt)
+   {
+     ComPtr<IDXGIResource> resource;
+     ComPtr<ID3D11Texture2D> acquired_texture;
+     ID3D11Device *device_handle = gst_d3d11_device_get_device_handle (device_);
+
+     /* Get new frame */
+-    HRESULT hr = dupl_->AcquireNextFrame(0, frame_info, &resource);
++    // The capture-object lock keeps dupl_ alive. Release the shared immediate
++    // context lock while waiting, so conversion/encoding of the prior frame
++    // can proceed. The bounded wait also lets the source observe flushing.
++    if (wait_ms)
++      gst_d3d11_device_unlock (device_);
++    if (attempt) {
++      g_atomic_int_set (&attempt->stage, DXGI_STAGE_ACQUIRE);
++      g_atomic_int_inc (&attempt->polls);
++    }
++    HRESULT hr = dupl_->AcquireNextFrame (wait_ms, frame_info, &resource);
++    if (wait_ms)
++      gst_d3d11_device_lock (device_);
++    if (attempt) {
++      g_atomic_int_set (&attempt->hr, hr);
++      g_atomic_int_set (&attempt->has_hr, TRUE);
++    }
+     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+       GST_TRACE ("Timeout");
+
+       *timeout = true;
+       return GST_FLOW_OK;
+     }
++
++    if (wait_ms && (hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED))
++      return GST_D3D11_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR;
+
+     *timeout = false;
+     *move_count = 0;
+@@ -764,6 +815,9 @@
+       return gst_d3d11_dxgi_capture_return_from_hr(device_handle, hr,
+           FrameInfoExpectedErrors);
+     }
++
++    lease.owner = dupl_.Get ();
++    if (attempt) g_atomic_int_set (&attempt->stage, DXGI_STAGE_TEXTURE);
+
+     GST_TRACE (
+         "LastPresentTime: %" G_GINT64_FORMAT
+@@ -1398,12 +1452,14 @@
+   }
+
+ private:
++  GstD3D11DxgiFrame last_image_ = {};
+   PTR_INFO ptr_info_;
+   DXGI_OUTDUPL_DESC output_desc_;
+   GstD3D11Device * device_;
+
+   ComPtr<ID3D11Texture2D> shared_texture_;
+   ComPtr<IDXGIKeyedMutex> keyed_mutex_;
++  bool owns_key_ = false;
+   ComPtr<ID3D11RenderTargetView> rtv_;
+   ComPtr<ID3D11Texture2D> move_texture_;
+   ComPtr<ID3D11VertexShader> vs_;
+@@ -1440,6 +1496,7 @@
+
+   D3D11DesktopDupObject *dupl_obj;
+   IDXGIOutput *output;
++  HRESULT duplicate_hr;
+
+   HMONITOR monitor_handle;
+   RECT desktop_coordinates;
+@@ -1732,7 +1789,8 @@
+   }
+
+   self->dupl_obj = new D3D11DesktopDupObject ();
+-  ret = self->dupl_obj->Init (self->device, self->monitor_handle);
++  self->duplicate_hr = S_OK;
++  ret = self->dupl_obj->Init (self->device, self->monitor_handle, self->output, self->duplicate_hr);
+   if (ret != GST_FLOW_OK) {
+     GST_WARNING_OBJECT (capture,
+         "Couldn't prepare capturing, %sexpected failure",
+@@ -1782,6 +1840,81 @@
+     GstD3D11Device * device, ID3D11Texture2D * texture,
+     ID3D11RenderTargetView * rtv, ShaderResource * resource,
+     D3D11_BOX * crop_box, gboolean draw_mouse)
++{
++  GstD3D11DxgiFrame unused = {};
++  return gst_d3d11_dxgi_capture_with_info (capture, device, texture, rtv,
++      resource, crop_box, draw_mouse, &unused);
++}
++
++HRESULT
++gst_d3d11_dxgi_capture_duplication_error (GstD3D11ScreenCapture * capture)
++{
++  auto *self = GST_D3D11_DXGI_CAPTURE (capture);
++  GstD3D11CSLockGuard lk (&self->lock);
++  return self->duplicate_hr;
++}
++
++GstFlowReturn
++gst_d3d11_dxgi_observe_poll (GstD3D11DxgiFrame * image,
++    const DXGI_OUTDUPL_FRAME_INFO * info, GstD3D11DxgiFrame * frame)
++{
++  const bool present = info && info->LastPresentTime.QuadPart != 0;
++  if (present) {
++    image->desktop_time = info->LastPresentTime.QuadPart;
++    image->masked = info->ProtectedContentMaskedOut;
++  }
++  if (info && info->LastMouseUpdateTime.QuadPart)
++    image->pointer_time = info->LastMouseUpdateTime.QuadPart;
++  *frame = *image;
++  frame->timeout = !info;
++  frame->acquired_desktop = present;
++  frame->accumulated = present ? info->AccumulatedFrames : 0;
++  return image->desktop_time ? GST_FLOW_OK : GST_D3D11_DXGI_FLOW_WAIT_UPDATE;
++}
++
++void
++gst_d3d11_dxgi_stats_delivered (GstD3D11DxgiStats * s,
++    const GstD3D11DxgiFrame * f, gboolean draw_mouse)
++{
++  ++s->frames;
++  if (s->last_desktop != f->desktop_time)
++    ++s->desktop_frames;
++  else if (draw_mouse && s->last_pointer != f->pointer_time)
++    ++s->cursor_only;
++  else
++    ++s->repeats;
++  s->last_desktop = f->desktop_time;
++  s->last_pointer = f->pointer_time;
++  s->timeouts += f->timeout != FALSE;
++  s->masked += f->masked != FALSE;
++  s->acquired_desktop += f->acquired_desktop != FALSE;
++  s->accumulated += f->accumulated;
++  if (f->accumulated > 1)
++    s->coalesced += f->accumulated - 1;
++}
++
++GstStructure *
++gst_d3d11_dxgi_stats_snapshot (const GstD3D11DxgiStats * s)
++{
++  return gst_structure_new ("dxgi-capture-stats",
++      "event-active", G_TYPE_BOOLEAN, s->event_active,
++      "frames", G_TYPE_UINT64, s->frames,
++      "desktop-frames", G_TYPE_UINT64, s->desktop_frames,
++      "cursor-only-frames", G_TYPE_UINT64, s->cursor_only,
++      "repeated-frames", G_TYPE_UINT64, s->repeats,
++      "timeouts", G_TYPE_UINT64, s->timeouts,
++      "acquired-desktop-frames", G_TYPE_UINT64, s->acquired_desktop,
++      "accumulated-frames", G_TYPE_UINT64, s->accumulated,
++      "coalesced-frames", G_TYPE_UINT64, s->coalesced,
++      "protected-masked-frames", G_TYPE_UINT64, s->masked, nullptr);
++}
++
++GstFlowReturn
++gst_d3d11_dxgi_capture_with_info (GstD3D11ScreenCapture * capture,
++    GstD3D11Device * device, ID3D11Texture2D * texture,
++    ID3D11RenderTargetView * rtv, ShaderResource * resource,
++    D3D11_BOX * crop_box, gboolean draw_mouse, GstD3D11DxgiFrame * frame,
++    guint wait_ms, const GstD3D11DxgiFrame * previous, GstD3D11DxgiAttempt *attempt)
+ {
+   GstD3D11DxgiCapture *self = GST_D3D11_DXGI_CAPTURE (capture);
+   GstFlowReturn ret = GST_FLOW_OK;
+@@ -1803,6 +1936,7 @@
+   }
+
+   GstD3D11CSLockGuard lk (&self->lock);
++  if (attempt) g_atomic_int_set (&attempt->stage, DXGI_STAGE_PREPARE);
+   if (!self->prepared)
+     ret = gst_d3d11_dxgi_capture_prepare (capture);
+
+@@ -1824,9 +1958,14 @@
+   }
+
+   gst_d3d11_device_lock (self->device);
+-  ret = self->dupl_obj->Capture ();
++  ret = self->dupl_obj->Capture (*frame, wait_ms, attempt);
++  if (ret == GST_FLOW_OK && previous && !frame->changed_since (*previous, draw_mouse))
++    ret = GST_D3D11_DXGI_FLOW_WAIT_UPDATE;
+   if (ret != GST_FLOW_OK) {
+     gst_d3d11_device_unlock (self->device);
++
++    if (ret == GST_D3D11_DXGI_FLOW_WAIT_UPDATE)
++      return ret;
+
+     delete self->dupl_obj;
+     self->dupl_obj = nullptr;
+@@ -1845,6 +1984,7 @@
+   if (shared_device)
+     gst_d3d11_device_lock (device);
+
++  if (attempt) g_atomic_int_set (&attempt->stage, DXGI_STAGE_OUTPUT);
+   ret = self->dupl_obj->CopyToTexture (device, texture, crop_box);
+   if (ret != GST_FLOW_OK)
+     goto out;
+@@ -1857,6 +1997,11 @@
+     gst_d3d11_device_unlock (device);
+
+   gst_d3d11_device_unlock (self->device);
++  if (ret != GST_FLOW_OK) {
++    delete self->dupl_obj;
++    self->dupl_obj = nullptr;
++    self->prepared = FALSE;
++  }
+
+   return ret;
+ }
