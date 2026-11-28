@@ -75,6 +75,8 @@ def desktop(args, binary, staging, output):
     app.mkdir()
     shutil.copy2(binary, app / ("Zet.exe" if windows else "zet"))
     shutil.copy2(ROOT / "README.md", app)
+    (app / "assets").mkdir()
+    shutil.copy2(ROOT / "assets/zet-banner.webp", app / "assets")
     shutil.copy2(ROOT / "LICENSE", app)
     licenses = PACKAGING / "licenses"
     if windows:

@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="assets/zet.png" width="88" height="88" alt="Zet app icon">
-</p>
-<h1 align="center">Zet</h1>
-<p align="center">Play on your desktop PC from your laptop.</p>
+<h1 id="zet" align="center">
+  <img src="assets/zet-banner.webp" width="100%" alt="Zet — Remote play and desktop streaming for Windows, macOS and Linux">
+</h1>
 <p align="center"><a href="https://github.com/prysmourne/ZET/releases/tag/v0.8.6"><strong>0.8.6 · Beta</strong></a></p>
 
 Zet streams video and stereo audio over a direct connection. Use your mouse and keyboard to play on a remote PC, or open several computers side by side in their own windows.
