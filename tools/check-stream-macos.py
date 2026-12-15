@@ -31,6 +31,7 @@ parser.add_argument("--bitrate", metavar="auto|MBPS", default="8",
 parser.add_argument("--fps", type=int, default=60, help="frame rate requested on both ends (default: 60)")
 parser.add_argument("--codec", choices=("h264", "h265"), default="h264", help="video codec explicitly requested by this viewer")
 parser.add_argument("--viewport", metavar="WIDTHxHEIGHT", help="set the QA player content size in backing pixels")
+parser.add_argument("--frame-generation", action="store_true", help="enable low-latency frame interpolation in the macOS viewer")
 parser.add_argument("--metalfx", action="store_true", help="enable MetalFX Spatial when the playback viewport exceeds the incoming frame")
 parser.add_argument("--audio", action="store_true", help="send a synthetic stereo Opus tone to an isolated test output")
 parser.add_argument("--no-video-repair", action="store_true", help="run the same link with video repair feedback disabled")
@@ -55,8 +56,8 @@ def dimensions(value):
 viewport = dimensions(args.viewport) if args.viewport else None
 requested = "host" if args.resolution == "host" else {"fit": dimensions(args.resolution)}
 motion_size = dimensions(args.synthetic_motion) if args.synthetic_motion else None
-if (args.client_042 or args.two_streams) and (args.codec != "h264" or args.metalfx or viewport):
-    parser.error("--codec, --metalfx and --viewport select a mode for the current single-stream client")
+if (args.client_042 or args.two_streams) and (args.codec != "h264" or args.metalfx or args.frame_generation or viewport):
+    parser.error("--codec, --metalfx, --frame-generation and --viewport select a mode for the current single-stream client")
 if args.client_042 and args.resolution != "1920x1080":
     parser.error("the archived client has no resolution preference")
 binary = args.binary.resolve() if args.binary else ROOT / "target/native-qa/release/zet"
@@ -88,6 +89,8 @@ with tempfile.TemporaryDirectory(prefix="nuvion-scene-") as tmp, ExitStack() as 
     env["ZET_QA_CODEC"] = args.codec
     if viewport:
         env.update(ZET_QA_VIEW_WIDTH=str(viewport["width"]), ZET_QA_VIEW_HEIGHT=str(viewport["height"]))
+    if args.frame_generation:
+        env["ZET_QA_FRAME_GENERATION"] = "1"
     if args.metalfx:
         env["ZET_QA_METALFX"] = "1"
     if args.audio:

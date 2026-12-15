@@ -1,4 +1,5 @@
 #import "Player.h"
+#import "FrameGeneration.h"
 #import "NativeError.h"
 #import "GameInput.h"
 #import <AppKit/AppKit.h>
@@ -117,6 +118,7 @@
 -(void)setDebugText:(NSString *)text;
 -(void)setMetalFX:(BOOL)enabled;
 -(void)setVsync:(BOOL)enabled;
+-(void)setFrameGeneration:(BOOL)enabled;
 -(void)stop;
 @end
 
@@ -175,6 +177,19 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
     NuvDebugBar *_debugBar;
     CVMetalTextureCacheRef _cache;
     dispatch_queue_t _drawQueue;
+    // One bounded job per player. Only the worker touches the VT session.
+    dispatch_queue_t _generationQueue;
+    dispatch_group_t _generationJob;
+    NuvFrameGenerator *_generator;
+    NSUInteger _generationEpoch;
+    size_t _generationWidth, _generationHeight;
+    NSInteger _refreshRate;
+    // Draw queue only. Retain one original, never a generated picture.
+    id _previous;
+    uint32_t _previousTimestamp;
+    double _previousArrival;
+    NSUInteger _previousEpoch;
+    BOOL _previousEligible, _pairedDrawables;
     id<MTLLibrary> _shaders;
     BOOL _supportsFX, _enableFX, _liveResize, _fullScreenTransition;
     NSUInteger _renderInputWidth, _renderInputHeight;
@@ -187,7 +202,7 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
     // A single outstanding draw job; while it waits for a drawable, decoded
     // frames replace this one slot. No unbounded queue of surface references.
     id _latest;
-    double _latestStart;
+    double _latestStart, _latestArrival;
     BOOL _renderQueued, _stopped, _fatal, _timestampValid, _showOnFirstFrame;
     uint32_t _latestTimestamp;
 }
@@ -225,6 +240,8 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
         return NO;
     }
     _drawQueue = dispatch_queue_create("io.nuvion.game.present", DISPATCH_QUEUE_SERIAL);
+    _generationQueue = dispatch_queue_create("io.nuvion.game.interpolate", DISPATCH_QUEUE_SERIAL);
+    _generationJob = dispatch_group_create();
     atomic_init(&needsKeyframe, true);
     atomic_init(&decoderInvalid, false);
     decodeSlots = dispatch_semaphore_create(3);
@@ -263,6 +280,7 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
     _window.releasedWhenClosed = NO;
     _window.acceptsMouseMovedEvents = YES;
     _window.delegate = self;
+    [self updateRefreshRate];
     [_surface installInput];
     [_window center];
     [_window makeFirstResponder:_surface];
@@ -319,6 +337,27 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
         self->_fx = nil;
         self->_fxConfig = nil;
     });
+}
+-(void)updateRefreshRate {
+    NSInteger hz = (_window.screen ?: NSScreen.mainScreen).maximumFramesPerSecond;
+    @synchronized(self) { _refreshRate = hz > 0 ? hz : 60; }
+}
+-(void)windowDidChangeScreen:(NSNotification *)note { [self updateRefreshRate]; }
+-(void)setFrameGeneration:(BOOL)enabled {
+    @synchronized(self) {
+        NuvGenerationStats *fg = &stats.generation;
+        if ((fg->state != NuvGenOff) == enabled) return;
+        _generationEpoch++;
+        stats.render_revision++;
+        fg->state = !enabled ? NuvGenOff : nuv_player_supports_frame_generation() ? NuvGenWaiting : NuvGenUnavailable;
+        fg->width = fg->height = 0;
+        fg->error = 0;
+        _generationWidth = _generationHeight = 0;
+        if (!enabled) {
+            dispatch_async(_drawQueue, ^{ self->_previous = nil; });
+            dispatch_async(_generationQueue, ^{ self->_generator = nil; });
+        }
+    }
 }
 -(void)setVsync:(BOOL)enabled {
     dispatch_async(dispatch_get_main_queue(), ^{ self.metal.displaySyncEnabled = enabled; });
@@ -412,6 +451,7 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
         }
         _latest = (__bridge id)image;
         _latestStart = submitted;
+        _latestArrival = decodedAt;
         if (_renderQueued) return;
         _renderQueued = YES;
         reveal = _showOnFirstFrame;
@@ -432,152 +472,303 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
         while ([self drawLatest]) { }
     });
 }
+-(id<CAMetalDrawable>)nextDrawable {
+    double waiting = CACurrentMediaTime();
+    id<CAMetalDrawable> drawable = [_metal nextDrawable];
+    double waited = CACurrentMediaTime() - waiting;
+    @synchronized(self) {
+        // Include timeouts. The layer may wait before it returns nil.
+        drawableWaitUs += (uint64_t)llround(waited * 1e6);
+        drawableWaitCount++;
+    }
+    return drawable;
+}
+-(id)midpointFor:(id)image timestamp:(uint32_t)timestamp arrival:(double)arrival
+            hold:(double *)hold {
+    NSUInteger epoch;
+    NSInteger refresh;
+    CVPixelBufferRef current = (__bridge CVPixelBufferRef)image;
+    size_t width = CVPixelBufferGetWidth(current), height = CVPixelBufferGetHeight(current);
+    @synchronized(self) {
+        if (stats.generation.state == NuvGenOff) return nil;
+        if (stats.generation.state == NuvGenUnavailable &&
+            (!_generationWidth || (_generationWidth == width && _generationHeight == height))) return nil;
+        epoch = _generationEpoch;
+        refresh = _refreshRate;
+    }
+    id previous = _previous;
+    uint32_t ticks = timestamp - _previousTimestamp;
+    double gap = arrival - _previousArrival;
+    BOOL continuous = previous && _previousEpoch == epoch && gap > 0 && gap < 0.1;
+    _previous = image;
+    _previousTimestamp = timestamp;
+    _previousArrival = arrival;
+    _previousEpoch = epoch;
+    CVPixelBufferRef prior = (__bridge CVPixelBufferRef)previous;
+    if (!continuous || width != CVPixelBufferGetWidth(prior) || height != CVPixelBufferGetHeight(prior) ||
+        !CGRectEqualToRect(CVImageBufferGetCleanRect(current), CVImageBufferGetCleanRect(prior))) {
+        _previousEligible = NO;
+        return nil;
+    }
+    // Allow capture jitter around half the display rate. Don't turn a long
+    // stall or an already fast stream into a queue of synthetic pictures.
+    double half = (double)ticks / 180000.;
+    BOOL eligible = half >= 0.9 / (double)refresh && half <= 1./40.;
+    BOOL wasEligible = _previousEligible;
+    _previousEligible = eligible;
+    double deadline = arrival + half * 0.75;
+    BOOL warm;
+    @synchronized(self) {
+        if (epoch != _generationEpoch || _stopped) return nil;
+        // An isolated late frame must not load a model or change buffering.
+        // Require two successive intervals to switch either way.
+        if (!eligible) {
+            if (!wasEligible) stats.generation.state = NuvGenBypass;
+            return nil;
+        }
+        if (!wasEligible && stats.generation.state != NuvGenActive) return nil;
+        if (CACurrentMediaTime() >= deadline ||
+            dispatch_group_wait(_generationJob, DISPATCH_TIME_NOW)) {
+            stats.generation.skipped++;
+            return nil;
+        }
+        warm = _generationWidth == width && _generationHeight == height;
+        if (!warm) {
+            _generationWidth = width;
+            _generationHeight = height;
+            stats.generation.state = NuvGenWaiting;
+            stats.generation.error = 0;
+        }
+    }
+    __block id middle = nil;
+    dispatch_group_async(_generationJob, _generationQueue, ^{
+        @autoreleasepool {
+            @synchronized(self) {
+                if (epoch != self->_generationEpoch || self->_stopped) return;
+            }
+            if (!warm) {
+                self->_generator = nil;
+                self->_generator = [[NuvFrameGenerator alloc] initWithWidth:width height:height];
+            }
+            NuvFrameGenerator *gen = self->_generator;
+            double begin = CACurrentMediaTime();
+            middle = [gen midpointFrom:previous to:image ticks:ticks];
+            uint64_t elapsed = (uint64_t)llround((CACurrentMediaTime() - begin)*1e6);
+            @synchronized(self) {
+                if (epoch != self->_generationEpoch || self->_stopped) return;
+                NuvGenerationStats *fg = &self->stats.generation;
+                fg->width = (uint32_t)gen.width;
+                fg->height = (uint32_t)gen.height;
+                fg->error = gen.error;
+                fg->state = middle ? NuvGenActive : NuvGenUnavailable;
+                if (middle) {
+                    fg->computed++;
+                    fg->compute_us += elapsed;
+                }
+            }
+        }
+    });
+    // Model loading may take seconds. Never wait for startup, and abandon a
+    // late result before it can displace an original or accumulate latency.
+    double budget = deadline - CACurrentMediaTime();
+    BOOL missed = !warm || budget <= 0 ||
+        dispatch_group_wait(_generationJob, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(budget * 1e9)));
+    @synchronized(self) {
+        if (epoch != _generationEpoch || _stopped) return nil;
+        if (missed || _latest) { stats.generation.skipped++; return nil; }
+    }
+    // Anchor the original to the actual presentation of the midpoint.
+    // Leave room for RTP jitter near a single display refresh interval.
+    *hold = half * 0.9;
+    return middle;
+}
 -(BOOL)drawLatest {
     @autoreleasepool {
+        BOOL pairs;
         @synchronized(self) {
             if (!_latest || _stopped || _fatal) { _renderQueued = NO; return NO; }
+            pairs = stats.generation.state == NuvGenActive;
         }
-        double waiting = CACurrentMediaTime();
-        id<CAMetalDrawable> drawable = [_metal nextDrawable];
-        double waited = CACurrentMediaTime() - waiting;
+        // Only an active pair needs a third drawable alongside the visible
+        // picture. Keep the two-buffer latency bound in bypass mode.
+        if (_pairedDrawables != pairs) {
+            _metal.maximumDrawableCount = pairs ? 3 : 2;
+            _pairedDrawables = pairs;
+        }
+        id<CAMetalDrawable> drawable = [self nextDrawable];
         id image;
-        double start;
-        BOOL enableFX, resizing;
+        double start, arrival;
+        uint32_t timestamp;
+        BOOL enableFX, resizing, generate;
         @synchronized(self) {
-            // Include timeouts. The layer may wait before it returns nil.
-            drawableWaitUs += (uint64_t)llround(waited * 1e6);
-            drawableWaitCount++;
             image = _latest; start = _latestStart; _latest = nil;
+            timestamp = _latestTimestamp;
+            arrival = _latestArrival;
             enableFX = _enableFX; resizing = _liveResize || _fullScreenTransition;
+            generate = stats.generation.state != NuvGenOff && !resizing;
             if (!image || _stopped) { _renderQueued = NO; return NO; }
+        }
+        double hold = 0;
+        if (drawable && generate) {
+            id middle = [self midpointFor:image timestamp:timestamp arrival:arrival hold:&hold];
+            if (middle && [self render:middle original:image drawable:drawable start:start hold:0
+                               metalFX:enableFX resizing:resizing]) {
+                drawable = nil;
+                drawable = [self nextDrawable];
+            } else hold = 0;
+        }
+        @synchronized(self) {
+            if (_stopped || _fatal) { _renderQueued = NO; return NO; }
             if (!drawable) {
                 stats.dropped++;
                 stats.presentation_drops.drawable_unavailable++;
                 return YES;
             }
         }
-        CVPixelBufferRef buffer = (__bridge CVPixelBufferRef)image;
-        CVMetalTextureRef planeY = NULL, planeUV = NULL;
-        CVReturn yStatus = CVMetalTextureCacheCreateTextureFromImage(NULL, _cache, buffer, NULL, MTLPixelFormatR8Unorm,
-            CVPixelBufferGetWidthOfPlane(buffer, 0), CVPixelBufferGetHeightOfPlane(buffer, 0), 0, &planeY);
-        CVReturn uvStatus = CVMetalTextureCacheCreateTextureFromImage(NULL, _cache, buffer, NULL, MTLPixelFormatRG8Unorm,
-            CVPixelBufferGetWidthOfPlane(buffer, 1), CVPixelBufferGetHeightOfPlane(buffer, 1), 1, &planeUV);
-        if (yStatus || uvStatus) {
-            if (planeY) CFRelease(planeY);
-            if (planeUV) CFRelease(planeUV);
-            [self fail:@"Could not map the video frame to Metal textures."];
-            return YES;
-        }
-        id yView = CFBridgingRelease(planeY), uvView = CFBridgingRelease(planeUV);
-        CGSize display = CVImageBufferGetDisplaySize(buffer);
-        CGRect clean = CVImageBufferGetCleanRect(buffer);
-        NSUInteger viewW = drawable.texture.width, viewH = drawable.texture.height;
-        CGSize fit = NuvVideoRect(CGSizeMake(viewW, viewH), display).size;
-        NSUInteger outW = (NSUInteger)MAX(1, llround(fit.width)), outH = (NSUInteger)MAX(1, llround(fit.height));
-        CGRect box = CGRectMake((viewW-outW)/2, (viewH-outH)/2, outW, outH);
-        NSUInteger srcW = (NSUInteger)MAX(1, llround(clean.size.width));
-        NSUInteger srcH = (NSUInteger)MAX(1, llround(clean.size.height));
-        id<MTLFXSpatialScaler> scaler = nil;
-        uint32_t fxState = NuvFXOff;
-        if (enableFX) {
-            if (!_supportsFX) fxState = NuvFXUnavailable;
-            else if (outW < srcW || outH < srcH || (outW == srcW && outH == srcH))
-                fxState = NuvFXNoUpscale;
-            // Allocate full-size MetalFX textures once the drag or full-screen
-            // animation has settled on its final backing-pixel dimensions.
-            else if (resizing) fxState = NuvFXResizing;
-            else {
-                BOOL fills = outW == viewW && outH == viewH;
-                scaler = [self scalerForWidth:srcW height:srcH outputWidth:outW height:outH
-                                     drawable:fills ? drawable.texture : nil];
-                fxState = scaler ? NuvFXActive : NuvFXUnavailable;
-            }
-        }
-        if (_fxConfig && !scaler && fxState != NuvFXUnavailable) {
-            _fx = nil; _fxConfig = nil;
-        }
-        // Resizing or disabling MetalFX can release the current scaler while
-        // its last GPU command still uses its private scratch and textures.
-        NSArray *resources = scaler ? @[image, yView, uvView, scaler] : @[image, yView, uvView];
-        id<MTLCommandBuffer> command = [_commands commandBuffer];
-        id<MTLRenderCommandEncoder> enc = scaler
-            ? videoPass(command, scaler.colorTexture, CGRectMake(0, 0, srcW, srcH))
-            : videoPass(command, drawable.texture, box);
-        if (!enc) { [self fail:@"Could not start the Metal render pass."]; return YES; }
-        [enc setRenderPipelineState:_pipeline];
-        [enc setFragmentTexture:CVMetalTextureGetTexture(planeY) atIndex:0];
-        [enc setFragmentTexture:CVMetalTextureGetTexture(planeUV) atIndex:1];
-        CFTypeRef matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, NULL);
-        BOOL sd = matrix ? CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4) : display.height < 720;
-        BOOL bt2020 = matrix && CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_2020);
-        if (matrix) CFRelease(matrix);
-        float kr = sd ? 0.299f : bt2020 ? 0.2627f : 0.2126f;
-        float kb = sd ? 0.114f : bt2020 ? 0.0593f : 0.0722f;
-        float kg = 1 - kr - kb;
-        float color[] = {2*(1-kr), 2*kb*(1-kb)/kg, 2*kr*(1-kr)/kg, 2*(1-kb)};
-        [enc setFragmentBytes:color length:sizeof(color) atIndex:0];
-        double w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer);
-        float region[] = {(float)(clean.origin.x/w), (float)(clean.origin.y/h),
-                          (float)(clean.size.width/w), (float)(clean.size.height/h)};
-        [enc setFragmentBytes:region length:sizeof(region) atIndex:1];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [enc endEncoding];
-        if (scaler) {
-            if (_fxDirect) scaler.outputTexture = drawable.texture;
-            [scaler encodeToCommandBuffer:command];
-            if (!_fxDirect) {
-                // Place the upscaled image at 1:1 pixels and clear the letterbox margins.
-                enc = videoPass(command, drawable.texture, box);
-                if (!enc) { [self fail:@"Could not display the MetalFX output."]; return YES; }
-                [enc setRenderPipelineState:_showRGB];
-                [enc setFragmentTexture:scaler.outputTexture atIndex:0];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                [enc endEncoding];
-            }
-        }
-        uint64_t revision = 0;
-        @synchronized(self) {
-            if (_enableFX == enableFX) {
-                if (stats.metalfx_state != fxState || stats.output_width != outW || stats.output_height != outH ||
-                    _renderInputWidth != srcW || _renderInputHeight != srcH) stats.render_revision++;
-                stats.metalfx_state = fxState;
-                stats.output_width = (uint32_t)outW;
-                stats.output_height = (uint32_t)outH;
-                _renderInputWidth = srcW; _renderInputHeight = srcH;
-                revision = stats.render_revision;
-            }
-        }
-        [command addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-            (void)resources.count;
-            if (cb.status == MTLCommandBufferStatusError) {
-                [self fail:ZetErrorMessage(@"Metal could not render the frame.", cb.error)];
-            } else if (cb.GPUStartTime > 0 && cb.GPUEndTime >= cb.GPUStartTime) {
-                @synchronized(self) {
-                    if (self->stats.render_revision == revision) {
-                        self->stats.render_gpu_frames++;
-                        self->stats.render_gpu_us += (uint64_t)llround((cb.GPUEndTime-cb.GPUStartTime)*1e6);
-                    }
-                }
-            }
-        }];
-        [drawable addPresentedHandler:^(id<MTLDrawable> frame) {
-            double when = frame.presentedTime;
-            @synchronized(self) {
-                if (when > 0) {
-                    self->stats.presented++;
-                    self->stats.present_us += (uint64_t)(fmax(0,when-start)*1e6);
-                } else {
-                    self->stats.dropped++;
-                    self->stats.presentation_drops.not_presented++;
-                }
-            }
-        }];
-        [command presentDrawable:drawable];
-        [command commit];
-        // Release cached plane textures of decoder buffers no longer in use.
-        CVMetalTextureCacheFlush(_cache, 0);
+        [self render:image original:image drawable:drawable start:start hold:hold
+            metalFX:enableFX resizing:resizing];
         return YES;
     }
+}
+-(BOOL)render:(id)image original:(id)original drawable:(id<CAMetalDrawable>)drawable
+        start:(double)start hold:(double)hold metalFX:(BOOL)enableFX resizing:(BOOL)resizing {
+    BOOL generated = image != original;
+    CVPixelBufferRef buffer = (__bridge CVPixelBufferRef)image;
+    CVPixelBufferRef reference = (__bridge CVPixelBufferRef)original;
+    CVMetalTextureRef planeY = NULL, planeUV = NULL;
+    CVReturn yStatus = CVMetalTextureCacheCreateTextureFromImage(NULL, _cache, buffer, NULL, MTLPixelFormatR8Unorm,
+        CVPixelBufferGetWidthOfPlane(buffer, 0), CVPixelBufferGetHeightOfPlane(buffer, 0), 0, &planeY);
+    CVReturn uvStatus = CVMetalTextureCacheCreateTextureFromImage(NULL, _cache, buffer, NULL, MTLPixelFormatRG8Unorm,
+        CVPixelBufferGetWidthOfPlane(buffer, 1), CVPixelBufferGetHeightOfPlane(buffer, 1), 1, &planeUV);
+    if (yStatus || uvStatus) {
+        if (planeY) CFRelease(planeY);
+        if (planeUV) CFRelease(planeUV);
+        if (generated) {
+            @synchronized(self) {
+                if (stats.generation.state != NuvGenOff) {
+                    stats.generation.state = NuvGenUnavailable;
+                    stats.generation.error = yStatus ?: uvStatus;
+                    stats.generation.skipped++;
+                }
+            }
+        } else [self fail:@"Could not map the video frame to Metal textures."];
+        return NO;
+    }
+    id yView = CFBridgingRelease(planeY), uvView = CFBridgingRelease(planeUV);
+    CGSize display = CVImageBufferGetDisplaySize(reference);
+    CGRect clean = CVImageBufferGetCleanRect(reference);
+    NSUInteger viewW = drawable.texture.width, viewH = drawable.texture.height;
+    CGSize fit = NuvVideoRect(CGSizeMake(viewW, viewH), display).size;
+    NSUInteger outW = (NSUInteger)MAX(1, llround(fit.width)), outH = (NSUInteger)MAX(1, llround(fit.height));
+    CGRect box = CGRectMake((viewW-outW)/2, (viewH-outH)/2, outW, outH);
+    NSUInteger srcW = (NSUInteger)MAX(1, llround(clean.size.width));
+    NSUInteger srcH = (NSUInteger)MAX(1, llround(clean.size.height));
+    id<MTLFXSpatialScaler> scaler = nil;
+    uint32_t fxState = NuvFXOff;
+    if (enableFX) {
+        if (!_supportsFX) fxState = NuvFXUnavailable;
+        else if (outW < srcW || outH < srcH || (outW == srcW && outH == srcH))
+            fxState = NuvFXNoUpscale;
+        // Allocate full-size MetalFX textures once the drag or full-screen
+        // animation has settled on its final backing-pixel dimensions.
+        else if (resizing) fxState = NuvFXResizing;
+        else {
+            BOOL fills = outW == viewW && outH == viewH;
+            scaler = [self scalerForWidth:srcW height:srcH outputWidth:outW height:outH
+                                 drawable:fills ? drawable.texture : nil];
+            fxState = scaler ? NuvFXActive : NuvFXUnavailable;
+        }
+    }
+    if (_fxConfig && !scaler && fxState != NuvFXUnavailable) {
+        _fx = nil; _fxConfig = nil;
+    }
+    // Resizing or disabling MetalFX can release the current scaler while
+    // its last GPU command still uses its private scratch and textures.
+    NSArray *resources = scaler ? @[image, yView, uvView, scaler] : @[image, yView, uvView];
+    id<MTLCommandBuffer> command = [_commands commandBuffer];
+    id<MTLRenderCommandEncoder> enc = scaler
+        ? videoPass(command, scaler.colorTexture, CGRectMake(0, 0, srcW, srcH))
+        : videoPass(command, drawable.texture, box);
+    if (!enc) { [self fail:@"Could not start the Metal render pass."]; return NO; }
+    [enc setRenderPipelineState:_pipeline];
+    [enc setFragmentTexture:CVMetalTextureGetTexture(planeY) atIndex:0];
+    [enc setFragmentTexture:CVMetalTextureGetTexture(planeUV) atIndex:1];
+    CFTypeRef matrix = CVBufferCopyAttachment(reference, kCVImageBufferYCbCrMatrixKey, NULL);
+    BOOL sd = matrix ? CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4) : display.height < 720;
+    BOOL bt2020 = matrix && CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_2020);
+    if (matrix) CFRelease(matrix);
+    float kr = sd ? 0.299f : bt2020 ? 0.2627f : 0.2126f;
+    float kb = sd ? 0.114f : bt2020 ? 0.0593f : 0.0722f;
+    float kg = 1 - kr - kb;
+    float color[] = {2*(1-kr), 2*kb*(1-kb)/kg, 2*kr*(1-kr)/kg, 2*(1-kb)};
+    [enc setFragmentBytes:color length:sizeof(color) atIndex:0];
+    // Both images use the same normalized source rectangle. The midpoint
+    // samples its smaller planes directly, without rebuilding the scaler.
+    double w = CVPixelBufferGetWidth(reference), h = CVPixelBufferGetHeight(reference);
+    float region[] = {(float)(clean.origin.x/w), (float)(clean.origin.y/h),
+                      (float)(clean.size.width/w), (float)(clean.size.height/h)};
+    [enc setFragmentBytes:region length:sizeof(region) atIndex:1];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    if (scaler) {
+        if (_fxDirect) scaler.outputTexture = drawable.texture;
+        [scaler encodeToCommandBuffer:command];
+        if (!_fxDirect) {
+            // Place the upscaled image at 1:1 pixels and clear the letterbox margins.
+            enc = videoPass(command, drawable.texture, box);
+            if (!enc) { [self fail:@"Could not display the MetalFX output."]; return NO; }
+            [enc setRenderPipelineState:_showRGB];
+            [enc setFragmentTexture:scaler.outputTexture atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+        }
+    }
+    uint64_t revision = 0;
+    @synchronized(self) {
+        if (_enableFX == enableFX) {
+            if (stats.metalfx_state != fxState || stats.output_width != outW || stats.output_height != outH ||
+                _renderInputWidth != srcW || _renderInputHeight != srcH) stats.render_revision++;
+            stats.metalfx_state = fxState;
+            stats.output_width = (uint32_t)outW;
+            stats.output_height = (uint32_t)outH;
+            _renderInputWidth = srcW; _renderInputHeight = srcH;
+            revision = stats.render_revision;
+        }
+    }
+    [command addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        (void)resources.count;
+        if (cb.status == MTLCommandBufferStatusError) {
+            [self fail:ZetErrorMessage(@"Metal could not render the frame.", cb.error)];
+        } else if (cb.GPUStartTime > 0 && cb.GPUEndTime >= cb.GPUStartTime) {
+            @synchronized(self) {
+                if (self->stats.render_revision == revision) {
+                    self->stats.render_gpu_frames++;
+                    self->stats.render_gpu_us += (uint64_t)llround((cb.GPUEndTime-cb.GPUStartTime)*1e6);
+                }
+            }
+        }
+    }];
+    [drawable addPresentedHandler:^(id<MTLDrawable> frame) {
+        double when = frame.presentedTime;
+        @synchronized(self) {
+            if (generated) {
+                if (when > 0) self->stats.generation.presented++;
+                else self->stats.generation.skipped++;
+            } else if (when > 0) {
+                self->stats.presented++;
+                self->stats.present_us += (uint64_t)(fmax(0,when-start)*1e6);
+            } else {
+                self->stats.dropped++;
+                self->stats.presentation_drops.not_presented++;
+            }
+        }
+    }];
+    if (hold > 0) [command presentDrawable:drawable afterMinimumDuration:hold];
+    else [command presentDrawable:drawable];
+    [command commit];
+    // Release cached plane textures of decoder buffers no longer in use.
+    CVMetalTextureCacheFlush(_cache, 0);
+    return YES;
 }
 @end
 
@@ -781,6 +972,11 @@ int nuv_player_submit(void *handle, const uint8_t *bytes, size_t size, uint32_t 
 void nuv_player_set_metalfx(void *handle, bool enabled) {
     @autoreleasepool {
         [(__bridge NuvPlayer *)handle setMetalFX:enabled];
+    }
+}
+void nuv_player_set_frame_generation(void *handle, bool enabled) {
+    @autoreleasepool {
+        [(__bridge NuvPlayer *)handle setFrameGeneration:enabled];
     }
 }
 void nuv_player_set_vsync(void *handle, bool enabled) {

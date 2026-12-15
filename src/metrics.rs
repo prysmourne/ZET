@@ -65,6 +65,33 @@ impl Baseline {
         });
         #[cfg(target_os = "macos")]
         {
+            // A midpoint is visible output, but it does not represent a new
+            // input sample. Keep latency and drop accounting on originals.
+            let fg = player.generation;
+            let previous = self.player.generation;
+            let generated = fg.presented - previous.presented;
+            sample["renderedFps"] = json!((shown + generated) as f64 / seconds);
+            sample["presentedFrames"] = json!(player.presented + fg.presented);
+            sample["originalPresentedFrames"] = json!(player.presented);
+            sample["frameGenerationRequested"] = json!(fg.state != 0);
+            sample["frameGenerationState"] = json!(match fg.state {
+                0 => "off",
+                1 => "active",
+                3 => "bypass",
+                4 => "unavailable",
+                _ => "waiting",
+            });
+            sample["frameGenerationError"] = json!((fg.error != 0).then_some(fg.error));
+            sample["interpolationWidth"] = json!(fg.width);
+            sample["interpolationHeight"] = json!(fg.height);
+            sample["interpolatedFrames"] = json!(fg.computed);
+            sample["generatedFrames"] = json!(fg.presented);
+            sample["generatedFps"] = json!(generated as f64 / seconds);
+            sample["skippedGeneratedFrames"] = json!(fg.skipped);
+            sample["interpolationMs"] = json!(mean(
+                (fg.compute_us - previous.compute_us) as f64 / 1000.,
+                fg.computed - previous.computed,
+            ));
             let gpu_frames = player.render_gpu_frames - self.player.render_gpu_frames;
             if player.render_revision == self.player.render_revision {
                 sample["drawableWaitMs"] = json!(mean(
@@ -246,6 +273,39 @@ impl Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn interpolation_increases_output_but_does_not_dilute_original_latency() {
+        let mut baseline = Baseline::new(RtcStats::default(), PlayerStats::default());
+        let mut player = PlayerStats {
+            decoded: 2,
+            presented: 2,
+            present_us: 60000,
+            generation: crate::player::GenerationStats {
+                state: 1,
+                computed: 2,
+                presented: 1,
+                skipped: 1,
+                compute_us: 7000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let active = baseline.sample(RtcStats::default(), player);
+        assert_eq!(active["frameGenerationState"], "active");
+        assert_eq!(active["presentedFrames"], 3);
+        assert_eq!(active["originalPresentedFrames"], 2);
+        assert_eq!(active["generatedFrames"], 1);
+        assert_eq!(active["framesDropped"], 0);
+        assert_eq!(active["interpolationMs"], 3.5);
+        assert_eq!(active["submitToPresentMs"], 30.0);
+        player.generation.state = 0;
+        let idle = baseline.sample(RtcStats::default(), player);
+        assert_eq!(idle["frameGenerationRequested"], false);
+        assert_eq!(idle["renderedFps"], 0.0);
+        assert!(idle["interpolationMs"].is_null() && idle["submitToPresentMs"].is_null());
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

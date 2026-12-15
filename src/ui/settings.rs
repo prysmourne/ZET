@@ -26,6 +26,8 @@ pub(super) struct Settings {
     #[cfg(target_os = "macos")]
     pub metalfx: bool,
     #[cfg(target_os = "macos")]
+    pub frame_generation: bool,
+    #[cfg(target_os = "macos")]
     pub metalfx_scale: u8,
     #[serde(alias = "height", deserialize_with = "Resolution::read_preference")]
     pub resolution: Resolution,
@@ -60,6 +62,8 @@ impl Default for Settings {
             video_codec: Default::default(),
             #[cfg(target_os = "macos")]
             metalfx: false,
+            #[cfg(target_os = "macos")]
+            frame_generation: false,
             #[cfg(target_os = "macos")]
             metalfx_scale: 67,
             resolution: Resolution::Client,
@@ -136,8 +140,13 @@ impl Settings {
     // A profile copied from another Mac must not request a smaller stream
     // when this device cannot upscale it. Skip probing the GPU when disabled.
     #[cfg(target_os = "macos")]
-    pub fn with_metalfx_support(mut self, supported: impl FnOnce() -> bool) -> Self {
-        self.metalfx = self.metalfx && supported();
+    pub fn with_video_support(
+        mut self,
+        upscale: impl FnOnce() -> bool,
+        interpolate: impl FnOnce() -> bool,
+    ) -> Self {
+        self.metalfx = self.metalfx && upscale();
+        self.frame_generation = self.frame_generation && interpolate();
         self
     }
     fn read(dir: &Path) -> Result<Self, String> {
@@ -186,20 +195,24 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn metalfx_only_scales_a_requested_client_or_fixed_size() {
-        let mut settings = Settings::default();
+        let mut settings = Settings {
+            frame_generation: true,
+            ..Default::default()
+        };
         let screen = Some(Dimensions::FULL_HD);
         assert_eq!(
             settings.stream_size(screen),
             Ok(StreamSize::Fit(Dimensions::FULL_HD))
         );
         settings.metalfx = true;
-        let unsupported = settings.clone().with_metalfx_support(|| false);
-        assert!(!unsupported.metalfx);
+        let unsupported = settings.clone().with_video_support(|| false, || true);
+        assert!(!unsupported.metalfx && unsupported.frame_generation);
         assert_eq!(
             unsupported.stream_size(screen),
             Ok(StreamSize::Fit(Dimensions::FULL_HD))
         );
-        settings = settings.with_metalfx_support(|| true);
+        settings = settings.with_video_support(|| true, || false);
+        assert!(!settings.frame_generation && settings.metalfx);
         assert_eq!(
             settings.stream_size(screen),
             Ok(StreamSize::Fit(Dimensions {
@@ -241,7 +254,7 @@ mod tests {
             assert!(old.vsync && old.port_mapping);
             assert_eq!(old.video_codec, crate::video_codec::VideoCodec::H264);
             #[cfg(target_os = "macos")]
-            assert!(!old.metalfx && old.metalfx_scale == 67);
+            assert!(!old.metalfx && old.metalfx_scale == 67 && !old.frame_generation);
             for choice in [
                 Resolution::Client,
                 Resolution::Host,
@@ -298,6 +311,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         {
             p.metalfx = true;
+            p.frame_generation = true;
             p.metalfx_scale = 50;
         }
         p.host_preview_minutes = 12;

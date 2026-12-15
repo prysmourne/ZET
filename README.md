@@ -1,7 +1,7 @@
 <h1 id="zet" align="center">
   <img src="assets/zet-banner.webp" width="100%" alt="Zet — Remote play and desktop streaming for Windows, macOS and Linux">
 </h1>
-<p align="center"><a href="https://github.com/prysmourne/ZET/releases/tag/v0.8.6"><strong>0.8.6 · Beta</strong></a></p>
+<p align="center"><a href="https://github.com/prysmourne/ZET/releases/tag/v0.8.7"><strong>0.8.7 · Beta</strong></a></p>
 
 Zet streams video and stereo audio over a direct connection. Use your mouse and keyboard to play on a remote PC, or open several computers side by side in their own windows.
 
@@ -9,11 +9,13 @@ Zet streams video and stereo audio over a direct connection. Use your mouse and 
 
 | Platform | Download | Launch |
 | --- | --- | --- |
-| Windows 11 · x64 | [Windows ZIP](https://github.com/prysmourne/ZET/releases/download/v0.8.6/zet-0.8.6-windows-x64.zip) | Extract the whole archive and open `Zet.exe`. |
-| macOS 13+ · Apple Silicon | [macOS installer](https://github.com/prysmourne/ZET/releases/download/v0.8.6/zet-0.8.6-macos-arm64.pkg) | Run the installer and open Zet from Applications. |
-| Linux · x86_64, glibc 2.36+ | [Linux ZIP](https://github.com/prysmourne/ZET/releases/download/v0.8.6/zet-0.8.6-linux-x64.zip) | Extract the archive and run `./Zet/zet` in a graphical session. |
+| Windows 11 · x64 | [Windows ZIP](https://github.com/prysmourne/ZET/releases/download/v0.8.7/zet-0.8.7-windows-x64.zip) | Extract the whole archive and open `Zet.exe`. |
+| macOS 13+ · Apple Silicon | [macOS installer](https://github.com/prysmourne/ZET/releases/download/v0.8.7/zet-0.8.7-macos-arm64.pkg) | Run the installer and open Zet from Applications. |
+| Linux · x86_64, glibc 2.36+ | [Linux ZIP](https://github.com/prysmourne/ZET/releases/download/v0.8.7/zet-0.8.7-linux-x64.zip) | Extract the archive and run `./Zet/zet` in a graphical session. |
 
 Windows and macOS hosts support remote keyboard and mouse input. Linux hosts support screen and audio sharing. On Apple Silicon, the viewer uses VideoToolbox and Metal for H.264 and H.265 playback.
+
+In **Settings → Streaming** on Mac, **MetalFX Spatial** upscales the picture. **Frame Generation** can smooth a 30 FPS stream to 60 FPS on supported Macs running macOS 26 or later. It adds latency and can introduce motion artifacts. Leave it off for the quickest response.
 
 ## Connect two computers
 
@@ -26,7 +28,7 @@ Windows and macOS hosts support remote keyboard and mouse input. Linux hosts sup
 The beta uses Rust 1.100.0, a C/C++ toolchain and CMake. Build from the release tag with the locked dependencies.
 
 ```sh
-git clone --branch v0.8.6 https://github.com/prysmourne/ZET.git
+git clone --branch v0.8.7 https://github.com/prysmourne/ZET.git
 cd ZET
 cargo build --release --locked
 ```

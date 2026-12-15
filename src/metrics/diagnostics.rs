@@ -91,6 +91,19 @@ pub(crate) fn display_rows(s: &Value, host: bool) -> Vec<(&'static str, String)>
     ));
     if !host {
         rows.push(("Displayed", number("renderedFps", "FPS")));
+        if s["frameGenerationRequested"] == true {
+            let status = match s["frameGenerationState"].as_str() {
+                Some("active") => format!(
+                    "{} · {}",
+                    number("generatedFps", "FPS"),
+                    number("interpolationMs", "ms")
+                ),
+                Some("bypass") => "Bypassed · frame rate".into(),
+                Some("unavailable") => "Unavailable".into(),
+                _ => "Waiting".into(),
+            };
+            rows.push(("Frame Generation", status));
+        }
     }
     rows.push(("RTT", number("rttMs", "ms")));
     if host || s["hostCaptureToEncodedMs"].is_number() {

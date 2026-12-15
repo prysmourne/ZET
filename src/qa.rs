@@ -69,6 +69,7 @@ async fn exercise(dir: &Path) -> Result<Value, String> {
         .transpose()
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
+    let frame_generation = env::var_os("ZET_QA_FRAME_GENERATION").is_some();
     let metalfx = env::var_os("ZET_QA_METALFX").is_some();
     let fps = env::var("ZET_QA_FPS")
         .map_or(Ok(60), |s| s.parse::<u16>())
@@ -174,7 +175,7 @@ async fn exercise(dir: &Path) -> Result<Value, String> {
         )?)
     };
     if let Some(client) = session.as_ref() {
-        client.set_metalfx(metalfx);
+        client.set_video_effects(metalfx, frame_generation);
     }
     let (ip, id) = poll(|| Ok(active(&host)?.requests.first().map(|r| (r.ip, r.id)))).await?;
     if !ip.is_loopback() {
@@ -296,6 +297,17 @@ async fn exercise(dir: &Path) -> Result<Value, String> {
                 "Wrong codec or scaler: host {}, client {}, requested MetalFX {}",
                 stats["codec"], client["codec"], client["metalFxRequested"]
             ));
+        }
+        if client["frameGenerationRequested"] != frame_generation
+            || (frame_generation
+                && fps == 30
+                && (client["generatedFrames"].as_u64().unwrap_or_default() == 0
+                    || client["originalPresentedFrames"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        == 0))
+        {
+            return Err(format!("Unexpected frame generation output: {client}"));
         }
         if metalfx
             && let (Some(w), Some(h), Some(ow), Some(oh)) = (

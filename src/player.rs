@@ -19,6 +19,20 @@ pub struct PresentationDrops {
     pub not_presented: u64,
 }
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Default, Copy, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GenerationStats {
+    pub computed: u64,
+    pub compute_us: u64,
+    pub presented: u64,
+    pub skipped: u64,
+    pub state: u32,
+    pub width: u32,
+    pub height: u32,
+    pub error: i32,
+}
+
 #[repr(C)]
 #[derive(Default, Copy, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlayerStats {
@@ -50,6 +64,9 @@ pub struct PlayerStats {
     #[cfg(target_os = "macos")]
     #[serde(default)]
     pub render_gpu_frames: u64,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub generation: GenerationStats,
     #[cfg(target_os = "macos")]
     #[serde(default)]
     pub drawable_wait_us: u64,

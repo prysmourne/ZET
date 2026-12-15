@@ -22,6 +22,8 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn nuv_player_supports_hevc() -> bool;
     fn nuv_player_supports_metalfx() -> bool;
+    fn nuv_player_supports_frame_generation() -> bool;
+    fn nuv_player_set_frame_generation(p: *mut c_void, enabled: bool);
     fn nuv_player_set_metalfx(p: *mut c_void, enabled: bool);
     fn nuv_player_set_vsync(p: *mut c_void, enabled: bool);
     fn nuv_player_submit(p: *mut c_void, data: *const u8, len: usize, stamp: u32) -> i32;
@@ -146,6 +148,11 @@ impl Player {
         *SUPPORTED.get_or_init(|| unsafe { nuv_player_supports_hevc() })
     }
 
+    pub fn frame_generation_supported() -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| unsafe { nuv_player_supports_frame_generation() })
+    }
+
     pub fn metalfx_supported() -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| unsafe { nuv_player_supports_metalfx() })
@@ -210,8 +217,11 @@ impl Player {
         let (bytes, len) = text.map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
         unsafe { nuv_player_set_debug_info(self.ptr.as_ptr(), bytes, len) };
     }
-    pub fn set_metalfx(&self, enabled: bool) {
-        unsafe { nuv_player_set_metalfx(self.ptr.as_ptr(), enabled) };
+    pub fn set_video_effects(&self, metalfx: bool, frame_generation: bool) {
+        unsafe {
+            nuv_player_set_metalfx(self.ptr.as_ptr(), metalfx);
+            nuv_player_set_frame_generation(self.ptr.as_ptr(), frame_generation);
+        }
     }
     pub fn set_vsync(&self, enabled: bool) {
         unsafe { nuv_player_set_vsync(self.ptr.as_ptr(), enabled) };

@@ -28,6 +28,7 @@ fn main() {
     }
     for name in [
         "GameInput",
+        "FrameGeneration",
         "Player",
         "Capture",
         "Camera",

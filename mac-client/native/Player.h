@@ -9,12 +9,20 @@ typedef struct {
     uint64_t stale_timestamp, replaced_before_draw, drawable_unavailable, not_presented;
 } NuvPresentationDrops;
 
+// Only originals contribute to decoded, presented, dropped and present_us.
+typedef struct {
+    uint64_t computed, compute_us, presented, skipped;
+    uint32_t state, width, height;
+    int32_t error;
+} NuvGenerationStats;
+
 typedef struct {
     uint64_t decoded, presented, dropped, decode_us, present_us;
     uint32_t width, height;
     NuvPresentationDrops presentation_drops;
     uint32_t metalfx_state, output_width, output_height;
     uint64_t render_revision, render_gpu_us, render_gpu_frames;
+    NuvGenerationStats generation;
 } NuvPlayerStats;
 
 typedef struct {
@@ -22,6 +30,7 @@ typedef struct {
     uint64_t drawable_wait_us, drawable_wait_count;
 } NuvPlayerTimedStats;
 
+enum { NuvGenOff, NuvGenActive, NuvGenWaiting, NuvGenBypass, NuvGenUnavailable };
 enum { NuvFXOff, NuvFXActive, NuvFXNoUpscale, NuvFXUnavailable, NuvFXWaiting, NuvFXResizing };
 
 // The callback borrows both strings until return. Enqueue the event without
@@ -35,6 +44,8 @@ void *nuv_player_create(void *context, NuvPlayerEvent event, bool show_on_first_
                         const char *host_name, bool hevc);
 bool nuv_player_supports_hevc(void);
 bool nuv_player_supports_metalfx(void);
+bool nuv_player_supports_frame_generation(void);
+void nuv_player_set_frame_generation(void *player, bool enabled);
 void nuv_player_set_metalfx(void *player, bool enabled);
 void nuv_player_set_vsync(void *player, bool enabled);
 // Supply complete, ordered AVC or HEVC access units with four-byte big-endian NAL lengths.

@@ -56,13 +56,13 @@ static void event(void * __unused ctx, int kind, const char *message, const char
     if (kind == NuvError) { fprintf(stderr, "player: %s\n", message); exit(2); }
 }
 
-static NuvPlayerStats present(void *player, NSData *picture, uint32_t *timestamp,
-                              uint32_t state, uint32_t width, uint32_t height) {
+static NuvPlayerStats presentAtRate(void *player, NSData *picture, uint32_t *timestamp,
+                                    uint32_t state, uint32_t width, uint32_t height, uint32_t ticks) {
     NuvPlayerStats stats;
     nuv_player_stats(player, &stats);
     uint64_t presented = stats.presented, timed = stats.render_gpu_frames;
     for (int i = 0; i < 90; i++) {
-        *timestamp += 3000;
+        *timestamp += ticks;
         CHECK(nuv_player_submit(player, picture.bytes, picture.length, *timestamp) == 0);
         NSDate *end = [NSDate dateWithTimeIntervalSinceNow:1.0/30];
         while (end.timeIntervalSinceNow > 0) {
@@ -78,6 +78,11 @@ static NuvPlayerStats present(void *player, NSData *picture, uint32_t *timestamp
             state, width, height, stats.metalfx_state, stats.output_width, stats.output_height,
             stats.decoded, stats.presented, stats.render_gpu_frames);
     exit(3);
+}
+
+static NuvPlayerStats present(void *player, NSData *picture, uint32_t *timestamp,
+                              uint32_t state, uint32_t width, uint32_t height) {
+    return presentAtRate(player, picture, timestamp, state, width, height, 3000);
 }
 
 static void runCodec(bool hevc) {
@@ -145,6 +150,38 @@ static void runCodec(bool hevc) {
     CHECK(stats.width == 320 && stats.height == 240);
     nuv_player_set_metalfx(player, false);
     present(player, replacement, &ts, NuvFXOff, 480, 360);
+    nuv_player_set_frame_generation(player, true);
+    if (nuv_player_supports_frame_generation()) {
+        // A live toggle must not need a new connection, and both effects can
+        // run independently even as the decoder renegotiates its resolution.
+        for (int i = 0; i < 150; i++) {
+            stats = present(player, replacement, &ts, NuvFXOff, 480, 360);
+            if (stats.generation.presented > 0) break;
+        }
+        CHECK(stats.generation.presented > 0 && stats.generation.state == NuvGenActive);
+        CHECK(stats.generation.width == 320 && stats.generation.height == 240);
+        uint64_t beforeResize = stats.generation.presented;
+        nuv_player_set_metalfx(player, true);
+        [window setContentSize:NSMakeSize(800/scale, 450/scale)];
+        for (int i = 0; i < 150; i++) {
+            stats = present(player, video, &ts, fx ? NuvFXActive : NuvFXUnavailable, 800, 450);
+            if (stats.generation.width == 640 && stats.generation.presented > beforeResize + 1) break;
+        }
+        CHECK(stats.generation.width == 640 && stats.generation.height == 360 && !stats.generation.error);
+        CHECK(stats.generation.state == NuvGenActive && stats.generation.presented > beforeResize + 1);
+        CHECK(layer.maximumDrawableCount == 3);
+        // A 240 FPS source cannot benefit from interpolation on this display.
+        for (int i = 0; i < 4; i++) {
+            stats = presentAtRate(player, video, &ts, fx ? NuvFXActive : NuvFXUnavailable, 800, 450, 375);
+        }
+        CHECK(stats.generation.state == NuvGenBypass && layer.maximumDrawableCount == 2);
+        nuv_player_set_frame_generation(player, false);
+        stats = present(player, video, &ts, fx ? NuvFXActive : NuvFXUnavailable, 800, 450);
+        CHECK(stats.generation.state == NuvGenOff && layer.maximumDrawableCount == 2);
+    } else {
+        stats = present(player, replacement, &ts, NuvFXOff, 480, 360);
+        CHECK(stats.generation.state == NuvGenUnavailable);
+    }
     nuv_player_destroy(player);
     printf("%s hardware decode, reconfiguration, letterbox, live scaler, native-size and downscale passed.\n",
            hevc ? "H.265" : "H.264");

@@ -360,7 +360,10 @@ impl Launcher {
             match result {
                 Ok(p) => {
                     #[cfg(target_os = "macos")]
-                    let p = p.with_metalfx_support(crate::player::Player::metalfx_supported);
+                    let p = p.with_video_support(
+                        crate::player::Player::metalfx_supported,
+                        crate::player::Player::frame_generation_supported,
+                    );
                     if let Some(host) = &self.hosting {
                         host.previews.set_interval(p.host_preview_minutes);
                     }
@@ -375,9 +378,13 @@ impl Launcher {
                         }
                     }
                     #[cfg(target_os = "macos")]
-                    if self.settings.metalfx != p.metalfx {
+                    if self.settings.metalfx != p.metalfx
+                        || self.settings.frame_generation != p.frame_generation
+                    {
                         for client in self.clients.values() {
-                            client.session.set_metalfx(p.metalfx);
+                            client
+                                .session
+                                .set_video_effects(p.metalfx, p.frame_generation);
                         }
                     }
                     self.draft = p.clone();

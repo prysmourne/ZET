@@ -120,7 +120,7 @@ impl Launcher {
                 session.set_debug_info(self.settings.show_debug_info);
                 session.set_vsync(self.settings.vsync);
                 #[cfg(target_os = "macos")]
-                session.set_metalfx(self.settings.metalfx);
+                session.set_video_effects(self.settings.metalfx, self.settings.frame_generation);
                 repaint_on_completion(ctx, session.completion());
                 self.clients.insert(
                     key.clone(),

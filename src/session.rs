@@ -60,6 +60,8 @@ struct DisplaySettings {
     vsync: bool,
     #[cfg(target_os = "macos")]
     metalfx: bool,
+    #[cfg(target_os = "macos")]
+    frame_generation: bool,
 }
 
 impl Default for DisplaySettings {
@@ -69,6 +71,8 @@ impl Default for DisplaySettings {
             vsync: true,
             #[cfg(target_os = "macos")]
             metalfx: false,
+            #[cfg(target_os = "macos")]
+            frame_generation: false,
         }
     }
 }
@@ -188,10 +192,12 @@ impl Session {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn set_metalfx(&self, enabled: bool) {
+    pub fn set_video_effects(&self, metalfx: bool, frame_generation: bool) {
         self.display.send_if_modified(|display| {
-            let changed = display.metalfx != enabled;
-            display.metalfx = enabled;
+            let changed =
+                display.metalfx != metalfx || display.frame_generation != frame_generation;
+            display.metalfx = metalfx;
+            display.frame_generation = frame_generation;
             changed
         });
     }
@@ -416,7 +422,7 @@ impl Session {
         let mut display = self.display.subscribe();
         let settings = *display.borrow_and_update();
         #[cfg(target_os = "macos")]
-        player.set_metalfx(settings.metalfx);
+        player.set_video_effects(settings.metalfx, settings.frame_generation);
         player.set_vsync(settings.vsync);
         if settings.debug {
             self.update_debug_bar(&player, true);
@@ -435,7 +441,7 @@ impl Session {
                 _ = display.changed() => {
                     let settings = *display.borrow_and_update();
                     #[cfg(target_os = "macos")]
-                    player.set_metalfx(settings.metalfx);
+                    player.set_video_effects(settings.metalfx, settings.frame_generation);
                     player.set_vsync(settings.vsync);
                     self.update_debug_bar(&player, settings.debug);
                 }

@@ -687,10 +687,15 @@ impl Settings {
             #[cfg(target_os = "macos")]
             {
                 let supported = crate::player::Player::metalfx_supported();
+                let interpolation = crate::player::Player::frame_generation_supported();
                 ui.horizontal_wrapped(|ui| {
                     ui.add_enabled(
                         supported,
                         egui::Checkbox::new(&mut self.metalfx, "MetalFX Spatial"),
+                    );
+                    ui.add_enabled(
+                        interpolation,
+                        egui::Checkbox::new(&mut self.frame_generation, "Frame Generation"),
                     );
                     ui.add_enabled_ui(supported && self.metalfx, |ui| {
                         let label = ui.label("Render scale");
@@ -715,6 +720,14 @@ impl Settings {
                         "Upscale when the video is smaller than the playback window"
                     } else {
                         "MetalFX Spatial is unavailable on this Mac"
+                    },
+                );
+                secondary(
+                    ui,
+                    if interpolation {
+                        "Frame Generation smooths low FPS video but adds latency. Try 30 FPS on a 60 Hz display."
+                    } else {
+                        "Frame Generation requires macOS 26 or later and a supported Mac."
                     },
                 );
             }

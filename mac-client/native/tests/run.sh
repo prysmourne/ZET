@@ -3,11 +3,18 @@ set -eu
 cd "$(dirname "$0")"
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
+if [ "${1-}" = "--frame-generation" ]; then
+    xcrun clang -O2 -fobjc-arc -fblocks -Wall -Wextra -Wconversion -Werror -fsanitize=undefined \
+        -mmacosx-version-min=13.0 FrameGenerationTests.m ../FrameGeneration.m \
+        -framework Foundation -framework CoreVideo -framework CoreMedia -framework VideoToolbox -o "$dir/frames"
+    "$dir/frames"
+    exit
+fi
 if [ "${1-}" = "--debug-bar" ] || [ "${1-}" = "--player-codecs" ]; then
     player_test=PlayerDebugTests
     if [ "$1" = "--player-codecs" ]; then player_test=PlayerCodecTests; fi
     xcrun clang -O1 -fobjc-arc -fblocks -Wall -Wextra -Wconversion -Werror -fsanitize=undefined \
-        -mmacosx-version-min=13.0 "$player_test.m" ../Player.m ../GameInput.m \
+        -mmacosx-version-min=13.0 "$player_test.m" ../Player.m ../FrameGeneration.m ../GameInput.m \
         -framework AppKit -framework CoreGraphics -framework QuartzCore -framework Metal -framework MetalFX \
         -framework CoreVideo -framework CoreMedia -framework VideoToolbox -o "$dir/player-test"
     "$dir/player-test"
