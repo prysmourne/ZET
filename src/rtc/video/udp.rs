@@ -439,6 +439,7 @@ mod tests {
         want[7..11].copy_from_slice(&((annex_b.len() - 11) as u32).to_be_bytes());
         let n = tx
             .frame(Frame {
+                end_of_picture: true,
                 annex_b,
                 captured_at: Instant::now(),
                 encoded_at: None,

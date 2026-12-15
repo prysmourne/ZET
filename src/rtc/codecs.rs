@@ -10,6 +10,36 @@ const HEVC_PT: u8 = 102;
 const HEVC_LEVEL: u8 = 183;
 const AVC_PROFILES: [&str; 5] = ["42e0", "4200", "4d00", "640c", "6400"];
 
+// A one-byte hint on the penultimate packet. Only sent when the marker
+// packet follows in the very same pacing group. The picture still uses
+// the normal RTP sequence space and marker, including with older peers.
+pub(crate) const TAIL_URI: &str = "urn:zet:rtp-hdrext:tail-v1";
+
+pub(crate) fn register_tail(media: &mut MediaEngine) -> webrtc::error::Result<()> {
+    media.register_header_extension(
+        webrtc::rtp_transceiver::rtp_codec::RTCRtpHeaderExtensionCapability {
+            uri: TAIL_URI.into(),
+        },
+        RTPCodecType::Video,
+        None,
+    )
+}
+
+pub(crate) struct Tail;
+
+impl webrtc::util::marshal::MarshalSize for Tail {
+    fn marshal_size(&self) -> usize {
+        1
+    }
+}
+
+impl webrtc::util::marshal::Marshal for Tail {
+    fn marshal_to(&self, out: &mut [u8]) -> webrtc::util::Result<usize> {
+        *out.first_mut().ok_or(webrtc::util::Error::ErrBufferShort)? = 1;
+        Ok(1)
+    }
+}
+
 pub(crate) fn register(
     media: &mut MediaEngine,
     codec: VideoCodec,

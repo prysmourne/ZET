@@ -95,6 +95,7 @@
 @public
     NuvPlayerStats stats;
     uint64_t drawableWaitUs, drawableWaitCount;
+    uint64_t readyToCommitUs, commitToPresentUs, gpuEndToPresentUs, gpuEndToPresentCount;
     // Used only by the serial producer, including decoder reconfiguration.
     VTDecompressionSessionRef decoder;
     CMVideoFormatDescriptionRef format;
@@ -611,7 +612,7 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
         double hold = 0;
         if (drawable && generate) {
             id middle = [self midpointFor:image timestamp:timestamp arrival:arrival hold:&hold];
-            if (middle && [self render:middle original:image drawable:drawable start:start hold:0
+            if (middle && [self render:middle original:image drawable:drawable start:start ready:arrival hold:0
                                metalFX:enableFX resizing:resizing]) {
                 drawable = nil;
                 drawable = [self nextDrawable];
@@ -625,13 +626,13 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
                 return YES;
             }
         }
-        [self render:image original:image drawable:drawable start:start hold:hold
+        [self render:image original:image drawable:drawable start:start ready:arrival hold:hold
             metalFX:enableFX resizing:resizing];
         return YES;
     }
 }
 -(BOOL)render:(id)image original:(id)original drawable:(id<CAMetalDrawable>)drawable
-        start:(double)start hold:(double)hold metalFX:(BOOL)enableFX resizing:(BOOL)resizing {
+        start:(double)start ready:(double)ready hold:(double)hold metalFX:(BOOL)enableFX resizing:(BOOL)resizing {
     BOOL generated = image != original;
     CVPixelBufferRef buffer = (__bridge CVPixelBufferRef)image;
     CVPixelBufferRef reference = (__bridge CVPixelBufferRef)original;
@@ -735,12 +736,16 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
             revision = stats.render_revision;
         }
     }
+    // GPU completion and presentation callbacks may run in either order.
+    // Only pair times from the same original, under the stats lock.
+    __block double gpuEnd = 0;
     [command addCompletedHandler:^(id<MTLCommandBuffer> cb) {
         (void)resources.count;
         if (cb.status == MTLCommandBufferStatusError) {
             [self fail:ZetErrorMessage(@"Metal could not render the frame.", cb.error)];
         } else if (cb.GPUStartTime > 0 && cb.GPUEndTime >= cb.GPUStartTime) {
             @synchronized(self) {
+                gpuEnd = cb.GPUEndTime;
                 if (self->stats.render_revision == revision) {
                     self->stats.render_gpu_frames++;
                     self->stats.render_gpu_us += (uint64_t)llround((cb.GPUEndTime-cb.GPUStartTime)*1e6);
@@ -748,6 +753,7 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
             }
         }
     }];
+    double commit = CACurrentMediaTime();
     [drawable addPresentedHandler:^(id<MTLDrawable> frame) {
         double when = frame.presentedTime;
         @synchronized(self) {
@@ -756,6 +762,12 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
                 else self->stats.generation.skipped++;
             } else if (when > 0) {
                 self->stats.presented++;
+                self->readyToCommitUs += (uint64_t)llround((commit-ready)*1e6);
+                self->commitToPresentUs += (uint64_t)llround(fmax(0,when-commit)*1e6);
+                if (gpuEnd > 0 && when >= gpuEnd) {
+                    self->gpuEndToPresentUs += (uint64_t)llround((when-gpuEnd)*1e6);
+                    self->gpuEndToPresentCount++;
+                }
                 self->stats.present_us += (uint64_t)(fmax(0,when-start)*1e6);
             } else {
                 self->stats.dropped++;
@@ -1003,7 +1015,10 @@ void nuv_player_stats(void *handle, NuvPlayerStats *out) {
 }
 void nuv_player_timed_stats(void *handle, NuvPlayerTimedStats *out) {
     NuvPlayer *p = (__bridge NuvPlayer *)handle;
-    @synchronized(p) { *out = (NuvPlayerTimedStats){p->stats, p->drawableWaitUs, p->drawableWaitCount}; }
+    @synchronized(p) {
+        *out = (NuvPlayerTimedStats){p->stats, p->drawableWaitUs, p->drawableWaitCount,
+            p->readyToCommitUs, p->commitToPresentUs, p->gpuEndToPresentUs, p->gpuEndToPresentCount};
+    }
 }
 void nuv_player_destroy(void *handle) {
     @autoreleasepool {

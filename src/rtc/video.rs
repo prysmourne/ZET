@@ -60,6 +60,8 @@ pub(super) struct Receiver {
     pending: HashMap<u16, QueuedPacket>,
     expires: Option<Instant>,
     repair_at: Option<Instant>,
+    pub(super) tail_id: Option<u8>,
+    tail_at: Option<Instant>,
     requested: HashSet<u16>,
     unit: Unit,
     repair: Option<Decoder>,
@@ -113,7 +115,9 @@ impl Receiver {
                 _ = async { if let Some(at) = deadline { tokio::time::sleep_until(at.into()).await; } }, if deadline.is_some() => self.tick(Instant::now(), output),
                 p = &mut read => return p,
                 Some(msg) = parity.recv(), if self.next.is_some() => {
-                    self.set_repair_enabled(enabled.load(Ordering::Acquire));
+                    // The unordered repair channel can overtake mode changes.
+                    enabled.store(true, Ordering::Release);
+                    self.set_repair_enabled(true);
                     self.repair(&msg.data, Instant::now(), output);
                 }
             }
@@ -131,6 +135,7 @@ impl Receiver {
     pub fn set_rtt(&mut self, rtt: Option<Duration>) {
         self.late_nack = rtt.is_some_and(|rtt| rtt > REORDER);
         if self.late_nack {
+            self.tail_at = None;
             self.repair_at = None;
         }
     }
@@ -150,6 +155,7 @@ impl Receiver {
         [
             self.expires,
             self.repair_at,
+            self.tail_at,
             self.confirmations.front().map(|p| p.expires),
         ]
         .into_iter()
@@ -159,6 +165,15 @@ impl Receiver {
 
     pub fn tick(&mut self, now: Instant, output: &mut impl Output) {
         self.confirm_due(now, output);
+        if self.tail_at.is_some_and(|at| now >= at) {
+            self.tail_at = None;
+            if let Some(seq) = self.next
+                && self.pending.is_empty()
+                && self.requested.insert(seq)
+            {
+                output.nack(&[seq]);
+            }
+        }
         if self.expires.is_some_and(|end| now >= end) {
             self.expire(output);
         } else if self.repair_at.is_some_and(|at| now >= at) {
@@ -345,6 +360,12 @@ impl Receiver {
                 self.drain(output);
             }
         } else if distance <= i16::MAX as u16 {
+            if self.pending.is_empty() {
+                // A speculative request may have raced the sender's cache.
+                // Keep one normal retry when a later packet proves the gap.
+                self.tail_at = None;
+                self.requested.remove(&next);
+            }
             let expires = at + self.reorder_window();
             if let std::collections::hash_map::Entry::Vacant(entry) = self.pending.entry(seq) {
                 entry.insert(QueuedPacket {
@@ -409,6 +430,16 @@ impl Receiver {
             output.filled_after_nack();
         }
         self.next = Some(seq.wrapping_add(1));
+        // Request a missing marker even if the desktop goes idle. Never
+        // declare a loss on a hint alone. Ordinary gap expiry still owns it.
+        self.tail_at = (!self.late_nack
+            && !packet.header.marker
+            && self
+                .tail_id
+                .and_then(|id| packet.header.get_extension(id))
+                .as_deref()
+                == Some(&[1][..]))
+        .then_some(at + NACK_DELAY * 2);
         if !self.started {
             self.warmup.push(QueuedPacket {
                 at,
@@ -666,6 +697,56 @@ mod tests {
             },
             payload: data.to_vec().into(),
         }
+    }
+
+    #[test]
+    fn missing_marker_can_be_requested_before_the_next_picture() {
+        let now = Instant::now();
+        for (arrives, slow, expected) in [(false, false, 1), (true, false, 0), (false, true, 0)] {
+            let mut rx = Receiver {
+                tail_id: Some(5),
+                ..Default::default()
+            };
+            let mut out = Frames::default();
+            if slow {
+                rx.set_rtt(Some(REORDER * 2));
+            }
+            let mut prefix = packet(u16::MAX, 1, false, &[0x67, 1]);
+            prefix.header.set_extension(5, vec![1].into()).unwrap();
+            rx.push(prefix, now, &mut out);
+            if arrives {
+                rx.push(packet(0, 1, true, &[0x65, 2]), now + NACK_DELAY, &mut out);
+            }
+            rx.tick(now + NACK_DELAY * 2, &mut out);
+            rx.tick(now + NACK_DELAY * 3, &mut out);
+            assert_eq!(out.nacks.len(), expected);
+            if expected != 0 {
+                assert_eq!(out.nacks, [0]);
+                rx.push(
+                    packet(0, 1, true, &[0x65, 2]),
+                    now + NACK_DELAY * 4,
+                    &mut out,
+                );
+                assert_eq!(out.frames.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn lost_early_request_does_not_suppress_a_confirmed_gap_retry() {
+        let now = Instant::now();
+        let mut rx = Receiver {
+            tail_id: Some(5),
+            ..Default::default()
+        };
+        let mut out = Frames::default();
+        let mut packet_one = packet(1, 1, false, &[0x67, 1]);
+        packet_one.header.set_extension(5, vec![1].into()).unwrap();
+        rx.push(packet_one, now, &mut out);
+        rx.tick(now + NACK_DELAY * 2, &mut out);
+        rx.push(packet(3, 2, true, &[0x65, 3]), now + REORDER, &mut out);
+        rx.tick(now + REORDER + NACK_DELAY, &mut out);
+        assert_eq!(out.nacks, [2, 2]);
     }
 
     #[test]

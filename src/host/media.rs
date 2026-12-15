@@ -1,6 +1,7 @@
 use crate::{audio, rtc::opus, video_repair};
 use serde::Serialize;
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -14,6 +15,7 @@ use webrtc::{
         PacketStatusChunk, SymbolTypeTcc, TransportLayerCc,
     },
     rtp::{
+        extension::{HeaderExtension, transport_cc_extension::TransportCcExtension},
         header::Header,
         packet::Packet,
         sequence::{Sequencer, new_random_sequencer},
@@ -23,8 +25,7 @@ use webrtc::{
         rtp_sender::RTCRtpSender,
     },
     track::track_local::{
-        TrackLocal, TrackLocalContext, TrackLocalWriter,
-        track_local_static_rtp::TrackLocalStaticRTP,
+        TrackLocal, TrackLocalContext, track_local_static_rtp::TrackLocalStaticRTP,
     },
 };
 
@@ -86,10 +87,102 @@ pub(super) struct SoundStats {
     pub error: Option<String>,
 }
 
+// At 100 Mbit/s this holds over three 100 ms reports of full-sized packets.
+// Late feedback can still report loss after its send stamps have aged out.
+const SEND_HISTORY: usize = 4096;
+
 #[derive(Default)]
-pub(super) struct TransportFeedback(Mutex<(u32, u32)>);
+struct SendHistory {
+    next: u16,
+    packets: VecDeque<(Instant, usize)>,
+    anchor: Option<(Instant, i64)>,
+    sample: FeedbackSample,
+}
+
+#[derive(Default)]
+pub(super) struct FeedbackSample {
+    pub received: u32,
+    pub lost: u32,
+    pub growth_us: Option<i64>,
+    pub delivery_bps: u32,
+}
+
+impl SendHistory {
+    fn stamp(&mut self, now: Instant, bytes: usize) -> u16 {
+        let seq = self.next;
+        self.next = seq.wrapping_add(1);
+        if self.packets.len() == SEND_HISTORY {
+            self.packets.pop_front();
+        }
+        self.packets.push_back((now, bytes));
+        seq
+    }
+
+    fn timing(&mut self, report: &TransportLayerCc, now: Instant) {
+        let count = usize::from(report.packet_status_count);
+        let distance = usize::from(self.next.wrapping_sub(report.base_sequence_number));
+        if count == 0
+            || count > distance
+            || distance > self.packets.len()
+            || report.recv_deltas.len() != count
+        {
+            return;
+        }
+        let start = self.packets.len() - distance;
+        let first = self.packets[start].0;
+        if now.duration_since(first) > Duration::from_millis(500)
+            || self.anchor.is_some_and(|(sent, _)| first <= sent)
+        {
+            return;
+        }
+        // Compare first packets across reports. Each is tied to a new reference
+        // clock, avoiding accumulated 250 us truncation on long packet trains.
+        let arrival = i64::from(report.reference_time) * 64_000 + report.recv_deltas[0].delta;
+        if let Some((sent, prev)) = self.anchor.replace((first, arrival)) {
+            let elapsed = first - sent;
+            let remote_us = (arrival - prev).rem_euclid((1 << 24) * 64_000);
+            if elapsed <= Duration::from_millis(500) && remote_us < 1_000_000 {
+                let growth = remote_us - elapsed.as_micros() as i64;
+                let peak = self.sample.growth_us.get_or_insert(growth);
+                *peak = (*peak).max(growth);
+            }
+        }
+
+        // Measure contiguous bursts only. Gaps scheduled by the sender do not
+        // describe the path's delivery rate. Round arrival intervals up by one
+        // TWCC tick and never infer a higher rate than we actually transmitted.
+        let mut bytes = 0u64;
+        let mut micros = 0u64;
+        for (i, delta) in report.recv_deltas.iter().enumerate().skip(1) {
+            let (sent, len) = self.packets[start + i];
+            let gap = (sent - self.packets[start + i - 1].0).as_micros() as u64;
+            if delta.delta < 0 {
+                return;
+            }
+            if gap < 500 {
+                bytes += len as u64;
+                micros += gap.max(delta.delta as u64 + 250);
+            }
+        }
+        if bytes >= 4 * video_repair::RTP_MTU as u64 {
+            self.sample.delivery_bps = (bytes * 8_000_000 / micros) as u32;
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TransportFeedback(Mutex<SendHistory>);
 
 impl TransportFeedback {
+    // Audio and video share one TWCC sequence space. The track negotiates
+    // extension IDs and the NACK interceptor caches the stamped original.
+    pub fn stamp(&self, bytes: usize) -> HeaderExtension {
+        let mut history = self.0.lock().unwrap();
+        HeaderExtension::TransportCc(TransportCcExtension {
+            transport_sequence: history.stamp(Instant::now(), bytes),
+        })
+    }
+
     pub fn record(&self, reader_ssrc: u32, packet: &dyn webrtc::rtcp::packet::Packet) {
         let Some(report) = packet.as_any().downcast_ref::<TransportLayerCc>() else {
             return;
@@ -98,14 +191,17 @@ impl TransportFeedback {
         // Only the reader named by this report counts its transport-wide range.
         if report.media_ssrc == reader_ssrc {
             let (received, lost) = feedback_counts(report);
-            let mut counts = self.0.lock().unwrap();
-            counts.0 = counts.0.saturating_add(received);
-            counts.1 = counts.1.saturating_add(lost);
+            let mut history = self.0.lock().unwrap();
+            history.sample.received = history.sample.received.saturating_add(received);
+            history.sample.lost = history.sample.lost.saturating_add(lost);
+            if lost == 0 {
+                history.timing(report, Instant::now());
+            }
         }
     }
 
-    pub fn take(&self) -> (u32, u32) {
-        std::mem::take(&mut *self.0.lock().unwrap())
+    pub fn take(&self) -> FeedbackSample {
+        std::mem::take(&mut self.0.lock().unwrap().sample)
     }
 }
 
@@ -148,6 +244,7 @@ fn feedback_counts(report: &TransportLayerCc) -> (u32, u32) {
 
 pub(super) struct SoundSender {
     track: Arc<TrackLocalStaticRTP>,
+    feedback: Arc<TransportFeedback>,
     pub sender: Arc<RTCRtpSender>,
     stats: Arc<Mutex<SoundStats>>,
     reports: JoinHandle<()>,
@@ -161,16 +258,18 @@ impl SoundSender {
         feedback: Arc<TransportFeedback>,
     ) -> Self {
         let reader = sender.clone();
+        let statuses = feedback.clone();
         let reports = tokio::spawn(async move {
             let ssrc = reader.get_parameters().await.encodings[0].ssrc;
             while let Ok((packets, _)) = reader.read_rtcp().await {
                 for packet in packets {
-                    feedback.record(ssrc, packet.as_ref());
+                    statuses.record(ssrc, packet.as_ref());
                 }
             }
         });
         Self {
             track,
+            feedback,
             sender,
             reports,
             stats: Arc::new(Mutex::new(SoundStats {
@@ -187,6 +286,7 @@ impl SoundSender {
 
     pub fn start(&mut self, synthetic: bool) {
         let track = self.track.clone();
+        let feedback = self.feedback.clone();
         let stats = self.stats.clone();
         self.capture = Some(tokio::spawn(async move {
             let run = async {
@@ -210,7 +310,11 @@ impl SoundSender {
                         },
                         payload: block.payload.into(),
                     };
-                    track.write_rtp(&packet).await.map_err(|e| e.to_string())?;
+                    let stamp = feedback.stamp(packet.payload.len());
+                    track
+                        .write_rtp_with_extensions(&packet, &[stamp])
+                        .await
+                        .map_err(|e| e.to_string())?;
                     previous = Some(timestamp);
                     let mut s = stats.lock().unwrap();
                     s.state = "streaming";
@@ -350,5 +454,63 @@ impl RepairSender {
 impl Drop for RepairSender {
     fn drop(&mut self) {
         self.worker.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use webrtc::rtcp::transport_feedbacks::transport_layer_cc::RecvDelta;
+
+    #[test]
+    fn twcc_uses_report_anchors_across_wrap_and_excludes_sender_gaps() {
+        let start = Instant::now();
+        let mut history = SendHistory {
+            next: u16::MAX - 2,
+            ..Default::default()
+        };
+        let mut report = TransportLayerCc {
+            reference_time: (1 << 24) - 1,
+            packet_status_count: 6,
+            recv_deltas: vec![RecvDelta::default(); 6],
+            ..Default::default()
+        };
+        for ms in [0, 100] {
+            let t = start + Duration::from_millis(ms);
+            report.base_sequence_number = history.next;
+            for gap in [0, 100, 200, 4000, 4100, 4200] {
+                history.stamp(t + Duration::from_micros(gap), 1200);
+            }
+            report.recv_deltas[0].delta = if ms == 0 { 4_000 } else { 46_000 };
+            report.recv_deltas[3].delta = 3_750;
+            history.timing(&report, t + Duration::from_millis(100));
+            report.reference_time = 0;
+        }
+        assert_eq!(history.sample.growth_us, Some(6_000));
+        // Four 1200 byte packets measured over at least one 250 us tick each.
+        assert_eq!(history.sample.delivery_bps, 38_400_000);
+        history.sample = FeedbackSample::default();
+        history.timing(&report, start + Duration::from_millis(250));
+        assert_eq!(history.sample.growth_us, None);
+        assert_eq!(history.sample.delivery_bps, 0);
+    }
+
+    #[test]
+    fn twcc_ignores_stale_and_out_of_history_reports() {
+        let start = Instant::now();
+        let mut history = SendHistory::default();
+        for _ in 0..SEND_HISTORY + 1 {
+            history.stamp(start, 1200);
+        }
+        let mut report = TransportLayerCc {
+            packet_status_count: 6,
+            recv_deltas: vec![RecvDelta::default(); 6],
+            ..Default::default()
+        };
+        history.timing(&report, start);
+        report.base_sequence_number = 1;
+        history.timing(&report, start + Duration::from_secs(1));
+        assert!(history.anchor.is_none());
+        assert_eq!(history.sample.delivery_bps, 0);
     }
 }

@@ -374,6 +374,7 @@ extern "C" fn frame(
     };
     slot.send(Frame {
         annex_b: bytes,
+        end_of_picture: true,
         captured_at: now
             .checked_sub(Duration::from_micros(capture_age_us))
             .unwrap_or(now),

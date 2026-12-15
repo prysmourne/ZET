@@ -2,6 +2,8 @@
 //! ICE, DTLS and SRTP still terminate at the two peers. Neither endpoint is
 //! taken from a packet payload: each must send an authenticated connectivity
 //! check from the IP already identified on its side of the signalling exchange.
+mod batch;
+
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -225,15 +227,15 @@ async fn relay(
     public: UdpSocket,
     mut remote_path: Path,
 ) -> io::Result<()> {
-    // Each socket has its own reusable buffer; the kernel already queues UDP.
-    let mut local_buf = vec![0; u16::MAX as usize];
-    let mut public_buf = vec![0; u16::MAX as usize];
+    let mut local_buf = vec![0; 2 * batch::MAX_DATAGRAM];
+    let mut public_buf = vec![0; batch::MAX_DATAGRAM];
+    let mut batching = batch::enabled();
     loop {
         let (received, buf, inbound, path, outbound, opposite) = tokio::select! {
-            packet = local.recv_from(&mut local_buf) =>
-                (packet, &local_buf, &local, &mut local_path, &public, &mut remote_path),
+            packet = local.recv_from(&mut local_buf[..batch::MAX_DATAGRAM]) =>
+                (packet, &mut local_buf, &local, &mut local_path, &public, &mut remote_path),
             packet = public.recv_from(&mut public_buf) =>
-                (packet, &public_buf, &public, &mut remote_path, &local, &mut local_path),
+                (packet, &mut public_buf, &public, &mut remote_path, &local, &mut local_path),
         };
         let (size, from) = match received {
             Ok(received) => received,
@@ -253,7 +255,18 @@ async fn relay(
             {
                 return Err(e);
             }
-            if let Err(e) = outbound.send_to(packet, destination).await
+            if batching && std::ptr::eq(inbound, &local) && batch::more(packet) {
+                batch::forward(
+                    inbound,
+                    from,
+                    outbound,
+                    destination,
+                    buf,
+                    size,
+                    &mut batching,
+                )
+                .await?;
+            } else if let Err(e) = outbound.send_to(packet, destination).await
                 && !packet_error(&e)
             {
                 return Err(e);

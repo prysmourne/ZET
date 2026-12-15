@@ -92,6 +92,20 @@ impl Baseline {
                 (fg.compute_us - previous.compute_us) as f64 / 1000.,
                 fg.computed - previous.computed,
             ));
+            sample["readyToCommitMs"] = json!(mean(
+                (player.ready_to_commit_us - self.player.ready_to_commit_us) as f64 / 1000.,
+                shown,
+            ));
+            sample["commitToPresentMs"] = json!(mean(
+                (player.commit_to_present_us - self.player.commit_to_present_us) as f64 / 1000.,
+                shown,
+            ));
+            let paired = player.gpu_end_to_present_count - self.player.gpu_end_to_present_count;
+            sample["gpuEndToPresentFrames"] = json!(paired);
+            sample["gpuEndToPresentMs"] = json!(mean(
+                (player.gpu_end_to_present_us - self.player.gpu_end_to_present_us) as f64 / 1000.,
+                paired,
+            ));
             let gpu_frames = player.render_gpu_frames - self.player.render_gpu_frames;
             if player.render_revision == self.player.render_revision {
                 sample["drawableWaitMs"] = json!(mean(

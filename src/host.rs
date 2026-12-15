@@ -675,7 +675,7 @@ async fn stream(
         Duration::from_secs(1),
     );
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut feedback = time::interval(Duration::from_millis(250));
+    let mut feedback = time::interval(Duration::from_millis(100));
     feedback.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut presented_source = false;
     let mut keyframes = KeyframeRequests::new(now);
@@ -773,6 +773,7 @@ async fn stream(
                     counters.rates.video,
                     frame.annex_b.len(),
                     counters.can_finish_early(now),
+                    counters.burst_rate(now),
                 );
                 sending = Some(Sending(rtc.send_frame(
                     frame,
@@ -783,8 +784,7 @@ async fn stream(
             Update::Sent(sent) => {
                 sending = None;
                 pacer = sent.pacer;
-                counters.sent(&sent);
-                if !presented_source && sent.completed.is_some() {
+                if counters.sent(&sent) && !presented_source {
                     presented_source = true;
                     let geometry = source.control_geometry();
                     let status = shared.control_status(true, geometry);
@@ -801,7 +801,9 @@ async fn stream(
                     video_repair,
                 } => {
                     if let Some(report) = video_repair {
-                        counters.feedback(report, Instant::now());
+                        counters
+                            .feedback(report, Instant::now(), &source, rtc)
+                            .await?;
                     }
                     counters.buffer = match buffer.as_deref() {
                         Some("minimum") => Some("minimum"),
@@ -822,7 +824,14 @@ async fn stream(
                 | Message::MotionBegin { .. }
                 | Message::Motion { .. }
                 | Message::MotionEnd { .. } => {}
-                Message::RequestKeyframe => repair = Some(KeyframePath::Control),
+                Message::RequestKeyframe { video_repair } => {
+                    if let Some(report) = video_repair {
+                        counters
+                            .feedback(report, Instant::now(), &source, rtc)
+                            .await?;
+                    }
+                    repair = Some(KeyframePath::Control);
+                }
                 Message::Bye => return Ok(()),
             },
             Update::Local(Command::Control(true, revision)) if presented_source => {

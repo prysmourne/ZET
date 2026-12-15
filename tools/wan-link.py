@@ -25,6 +25,7 @@ class Profile:
     # A zero extra delay drops the selected packets.
     disturbances: tuple = ()
     measure_after_warmup: bool = False
+    markers_only: bool = False
 
 
 PROFILES = {
@@ -36,6 +37,10 @@ PROFILES = {
         3, 40000, 110,
         disturbances=((3000, 1, 30), (6000, 2, 0), (7000, 3, 0), (10000, 1, 30)),
     ),
+    # Drop only the final RTP packet of ten pictures. Measure when a repeat
+    # reaches this same point on the path, without syncing the peer clocks.
+    "tail": Profile(3, 40000, 110, measure_after_warmup=True, markers_only=True,
+                    disturbances=tuple((1500 + n * 1200, 1, 0) for n in range(10))),
     # Repeated isolated losses and short bursts on a 36 ms minimum RTT.
     # The RTP retransmission cannot make the native receiver's 16 ms deadline.
     "repair": Profile(18, 40000, 40, measure_after_warmup=True, disturbances=tuple(
@@ -59,6 +64,9 @@ class MediaLink(asyncio.DatagramProtocol):
 
     def clear_counters(self):
         self.stats = {"outbound": 0, "dropped": 0, "injectedDrops": 0, "delayed": 0}
+        self.markers = {}
+        if self.profile.markers_only:
+            self.stats["markerRetryMs"] = []
         self.disturbance = 0
         self.affected = 0
 
@@ -92,17 +100,24 @@ class MediaLink(asyncio.DatagramProtocol):
                     self.stats["dropped"] += 1
                     return
                 self.last_departure = departure
+            if p.markers_only and self.markers:
+                # Sequence number, timestamp and SSRC identify one RTP packet.
+                dropped = self.markers.pop(packet[2:12], None)
+                if dropped is not None:
+                    self.stats["markerRetryMs"].append((now - dropped) * 1000)
             if self.disturbance < len(p.disturbances):
                 start, count, delay = p.disturbances[self.disturbance]
                 # The host offers AVC on 96 and HEVC on 102 (rtc/codecs.rs).
                 # SRTP leaves the RTP version and payload type in the clear.
                 video = len(packet) >= 12 and packet[0] >> 6 == 2 and (packet[1] & 0x7f) in (96, 102)
-                if elapsed >= start and video:
+                if elapsed >= start and video and (not p.markers_only or packet[1] & 0x80):
                     self.affected += 1
                     if self.affected == count:
                         self.disturbance += 1
                         self.affected = 0
                     if not delay:
+                        if p.markers_only:
+                            self.markers[packet[2:12]] = now
                         self.stats["injectedDrops"] += 1
                         self.stats["dropped"] += 1
                         return

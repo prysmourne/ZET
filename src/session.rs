@@ -453,7 +453,8 @@ impl Session {
                     self.update_debug_bar(&player, settings.debug);
                 }
                 _ = tick.tick() => {
-                    let sample = baseline.sample(peer.stats(), player.stats());
+                    let mut sample = baseline.sample(peer.stats(), player.stats());
+                    sample["vSyncRequested"] = display.borrow().vsync.into();
                     let mut v = self.view.lock().unwrap();
                     if !v.connected_once && Instant::now() >= deadline {
                         self.stop(answer_error.take().unwrap_or_else(|| "Video could not connect. Check the UDP port on the host.".into()));

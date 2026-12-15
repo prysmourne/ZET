@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use webrtc::{
     api::{
         APIBuilder,
@@ -45,6 +45,7 @@ use webrtc::{
 };
 
 // A stale absolute position is worthless. Drop it instead of queueing behind a stalled path.
+const MOTION_QUIET: Duration = Duration::from_millis(12);
 const MOTION_BUFFER: usize = 16 * 1024;
 const KEYFRAME_RETRY_MIN: Duration = Duration::from_millis(100);
 const KEYFRAME_RETRY_MAX: Duration = Duration::from_millis(500);
@@ -156,6 +157,7 @@ struct State {
     channel: OnceLock<Arc<RTCDataChannel>>,
     motion: OnceLock<Arc<RTCDataChannel>>,
     pointer: tokio::sync::Mutex<motion::Sender>,
+    motion_pending: Notify,
     ssrc: OnceLock<u32>,
     audio_started: AtomicBool,
     playback: Mutex<Option<audio::Playback>>,
@@ -238,6 +240,7 @@ impl Peer {
         let interceptors =
             configure_twcc_receiver_only(configure_rtcp_reports(Registry::new()), &mut media)
                 .map_err(|e| e.to_string())?;
+        codecs::register_tail(&mut media).map_err(|e| e.to_string())?;
         let mut settings = SettingEngine::default();
         settings.set_include_loopback_candidate(true);
         let api = APIBuilder::new()
@@ -260,6 +263,7 @@ impl Peer {
             channel: OnceLock::new(),
             motion: OnceLock::new(),
             pointer: tokio::sync::Mutex::default(),
+            motion_pending: Notify::new(),
             ssrc: OnceLock::new(),
             audio_started: AtomicBool::new(false),
             playback: Mutex::default(),
@@ -374,23 +378,31 @@ impl Peer {
                     .update(position)
                     .expect("an empty epoch accepts one OS movement")
             };
-            if let Some(channel) = channel
+            let sent = if let Some(channel) = channel
                 && channel.buffered_amount().await <= MOTION_BUFFER
                 && channel.send_text(message.to_string()).await.is_ok()
             {
-                pointer.deferred = false;
-                return Ok(());
+                if channel.max_retransmits().is_none() {
+                    pointer.confirm_at = None;
+                    return Ok(());
+                }
+                true
+            } else {
+                false
+            };
+            // Confirm the last v3 sample after a pause. A blocked channel
+            // instead gets a fixed deadline, even during continuous input.
+            let now = Instant::now();
+            let due = if sent {
+                now + MOTION_QUIET
+            } else {
+                let retry = now + Duration::from_millis(4);
+                pointer.confirm_at.map_or(retry, |at| at.min(retry))
+            };
+            if pointer.confirm_at.replace(due).is_none_or(|old| due < old) {
+                self.state.motion_pending.notify_one();
             }
-            if let Some(control) = self.state.channel.get()
-                && control.buffered_amount().await > MOTION_BUFFER
-            {
-                // A later snapshot supersedes this one. Preserve the final
-                // position for the next boundary or an idle heartbeat.
-                pointer.deferred = true;
-                return Ok(());
-            }
-            pointer.deferred = false;
-            return self.state.send(message).await;
+            return Ok(());
         }
         self.state.send(pointer.end(Some(&event))).await
     }
@@ -489,16 +501,16 @@ impl State {
                         && s.repair_channel.set(channel.clone()).is_ok()
                     {
                         let next = s.parity.clone();
-                        s.repair_active.store(true, Ordering::Release);
                         channel.on_message(Box::new(move |msg| {
                             if !msg.is_string && msg.data.len() <= video_repair::MAX_MESSAGE {
                                 let _ = next.try_send(msg);
                             }
                             Box::pin(async {})
                         }));
-                    } else if channel.label() == motion::CHANNEL
-                        && !channel.ordered()
-                        && channel.max_retransmits().is_none()
+                    } else if matches!(
+                        (channel.label(), channel.max_retransmits()),
+                        (motion::CHANNEL, Some(0)) | (motion::LEGACY_CHANNEL, None)
+                    ) && !channel.ordered()
                         && channel.max_packet_lifetime().is_none()
                         && s.motion.set(channel.clone()).is_ok()
                     {
@@ -634,36 +646,69 @@ impl State {
                     self.stats.lock().unwrap().rtt_ms = Some(elapsed.as_secs_f64() * 1000.);
                 }
             }
+            Some("repair-mode") => {
+                if let Some(active) = msg["active"].as_bool() {
+                    self.repair_active.store(active, Ordering::Release);
+                }
+            }
             Some("bye") => self.end_remote("closed"),
             _ => {}
         }
+    }
+
+    fn add_repair_report(&self, message: &mut Value) {
+        #[cfg(feature = "qa")]
+        if std::env::var_os("ZET_QA_NO_VIDEO_REPAIR").is_some() {
+            return;
+        }
+        let stats = self.stats.lock().unwrap();
+        message["videoRepair"] =
+            json!({"expired":stats.packets_lost, "recovered":stats.fec_confirmed_packets});
+    }
+
+    async fn confirm_motion(&self) -> Option<Instant> {
+        let mut pointer = self.pointer.lock().await;
+        let due = pointer.confirm_at?;
+        let valid = self
+            .grant
+            .lock()
+            .unwrap()
+            .as_deref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            == pointer.grant;
+        if valid {
+            if due > Instant::now() {
+                return Some(due);
+            }
+            if self.channel.get()?.buffered_amount().await > MOTION_BUFFER
+                || self.send(pointer.snapshot()).await.is_err()
+            {
+                return Some(Instant::now() + MOTION_QUIET);
+            }
+        }
+        pointer.confirm_at = None;
+        None
     }
 
     async fn heartbeat(self: Arc<Self>) {
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut seq = 0u64;
-        loop {
-            timer.tick().await;
+        let mut confirm: Option<Instant> = None;
+        while !self.ended.load(Ordering::Acquire) {
+            tokio::select! {
+                _ = timer.tick() => {}
+                _ = self.motion_pending.notified() => {
+                    confirm = self.confirm_motion().await;
+                    continue;
+                }
+                _ = async { tokio::time::sleep_until(confirm.unwrap().into()).await }, if confirm.is_some() => {
+                    confirm = self.confirm_motion().await;
+                    continue;
+                }
+            }
             if self.ended.load(Ordering::Acquire) {
                 break;
-            }
-            if let Some(channel) = self.channel.get()
-                && channel.buffered_amount().await <= MOTION_BUFFER
-            {
-                let mut pointer = self.pointer.lock().await;
-                if pointer.deferred {
-                    let valid = self
-                        .grant
-                        .lock()
-                        .unwrap()
-                        .as_deref()
-                        .and_then(|grant| uuid::Uuid::parse_str(grant).ok())
-                        == pointer.grant;
-                    if !valid || self.send(pointer.snapshot()).await.is_ok() {
-                        pointer.deferred = false;
-                    }
-                }
             }
             seq += 1;
             if self.ping.lock().unwrap().sent(seq, Instant::now()) {
@@ -671,15 +716,7 @@ impl State {
             }
             let grant = self.grant.lock().unwrap().clone();
             let mut ping = json!({"type":"ping","seq":seq,"grant":grant,"bufferMode":"minimum"});
-            #[cfg(feature = "qa")]
-            let advertise_repair = std::env::var_os("ZET_QA_NO_VIDEO_REPAIR").is_none();
-            #[cfg(not(feature = "qa"))]
-            let advertise_repair = true;
-            if advertise_repair {
-                let stats = self.stats.lock().unwrap();
-                ping["videoRepair"] =
-                    json!({"expired":stats.packets_lost, "recovered":stats.fec_confirmed_packets});
-            }
+            self.add_repair_report(&mut ping);
             if self.send(ping).await.is_err() {
                 self.end_remote("failed");
                 break;
@@ -712,7 +749,9 @@ impl State {
                 };
                 let _ = pc.write_rtcp(&[Box::new(pli)]).await;
             }
-            let _ = state.send(json!({"type":"request-keyframe"})).await;
+            let mut request = json!({"type":"request-keyframe"});
+            state.add_repair_report(&mut request);
+            let _ = state.send(request).await;
         });
     }
 
@@ -761,6 +800,14 @@ impl State {
             .rtcp_feedback
             .iter()
             .any(|fb| fb.typ == "nack" && fb.parameter.is_empty());
+        if supports_nack {
+            receiver.tail_id = track
+                .params()
+                .header_extensions
+                .iter()
+                .find(|ext| ext.uri == codecs::TAIL_URI)
+                .and_then(|ext| u8::try_from(ext.id).ok());
+        }
         let mut output = Video(self.clone(), supports_nack);
         let mut datagram = vec![0u8; u16::MAX as usize];
         while !self.ended.load(Ordering::Acquire) {
@@ -816,6 +863,11 @@ impl video::Output for Video {
         }
     }
     fn loss(&mut self, packets: u16) {
+        // Start retaining media before requesting a fresh IDR. The host can
+        // protect it before the reliable mode notification reaches us.
+        if self.0.repair_channel.get().is_some() {
+            self.0.repair_active.store(true, Ordering::Release);
+        }
         self.0.stats.lock().unwrap().packets_lost += u64::from(packets);
     }
     fn nack(&mut self, missing: &[u16]) {

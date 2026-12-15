@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 group = parser.add_mutually_exclusive_group()
 group.add_argument("--udp-video", action="store_true", help="experiment with Z1 encrypted UDP video on synthetic loopback only")
-group.add_argument("--profile", choices=("recovery","congested","limited","repair","transition"), help="shape the loopback UDP media path")
+group.add_argument("--profile", choices=("recovery","congested","limited","repair","transition","tail"), help="shape the loopback UDP media path")
 group.add_argument("--client-042", type=Path, help="also usable with the archived 0.4.2 QA client binary")
 group.add_argument("--two-streams", action="store_true", help="pair two local synthetic hosts, record both streams, then disconnect them independently")
 parser.add_argument("--output", type=Path, required=True)
@@ -32,6 +32,7 @@ parser.add_argument("--bitrate", metavar="auto|MBPS", default="8",
 parser.add_argument("--fps", type=int, default=60, help="frame rate requested on both ends (default: 60)")
 parser.add_argument("--codec", choices=("h264", "h265"), default="h264", help="video codec explicitly requested by this viewer")
 parser.add_argument("--viewport", metavar="WIDTHxHEIGHT", help="set the QA player content size in backing pixels")
+parser.add_argument("--no-vsync", action="store_true", help="disable display synchronization on the QA viewer")
 parser.add_argument("--frame-generation", action="store_true", help="enable low-latency frame interpolation in the macOS viewer")
 parser.add_argument("--metalfx", action="store_true", help="enable MetalFX Spatial when the playback viewport exceeds the incoming frame")
 parser.add_argument("--audio", action="store_true", help="send a synthetic stereo Opus tone to an isolated test output")
@@ -96,6 +97,8 @@ with tempfile.TemporaryDirectory(prefix="nuvion-scene-") as tmp, ExitStack() as 
         env["ZET_QA_UDP_VIDEO"] = "1"
     else:
         env.pop("ZET_QA_UDP_VIDEO", None)
+    if args.no_vsync:
+        env["ZET_QA_NO_VSYNC"] = "1"
     if args.frame_generation:
         env["ZET_QA_FRAME_GENERATION"] = "1"
     if args.metalfx:
@@ -163,6 +166,8 @@ with tempfile.TemporaryDirectory(prefix="nuvion-scene-") as tmp, ExitStack() as 
     if link:
         if args.profile == "recovery" and result["link"]["injectedDrops"] != 5:
             raise SystemExit("Recovery profile did not reach all five drops")
+        if args.profile == "tail" and result["link"]["injectedDrops"] != 10:
+            raise SystemExit("Tail profile did not reach all ten marker drops")
         if args.profile == "repair" and result["link"]["injectedDrops"] != 13:
             raise SystemExit("Repair profile did not reach all thirteen drops")
         if args.profile == "repair" and not args.no_video_repair:
