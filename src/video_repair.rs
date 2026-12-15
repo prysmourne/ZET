@@ -1,6 +1,6 @@
 //! Optional video repair messages on a dedicated, unordered, zero-retry data channel.
 //! The RTP sequence space contains only media. Losing parity can never damage a picture.
-use crate::{rtc::hevc, video_codec::VideoCodec};
+use crate::{rtc::payload::hevc_kind, video_codec::VideoCodec};
 use std::time::{Duration, Instant};
 use webrtc::rtp::{header::Header, packet::Packet};
 
@@ -78,7 +78,7 @@ fn is_reference(packet: &Packet, codec: VideoCodec) -> bool {
         // *_R VCL types can be references; IRAPs and VPS/SPS/PPS also
         // protect dependent pictures. The original FU type is in byte 2.
         let reference = |ty| matches!(ty, 1 | 3 | 5 | 7 | 9 | 16..=21 | 32..=34);
-        return match hevc::kind(&packet.payload) {
+        return match hevc_kind(&packet.payload) {
             Some(49) => packet.payload.get(2).is_some_and(|fu| reference(fu & 0x3f)),
             Some(48) => {
                 let mut rest = &packet.payload[2..];
@@ -88,7 +88,7 @@ fn is_reference(packet: &Packet, codec: VideoCodec) -> bool {
                     else {
                         return false;
                     };
-                    if hevc::kind(nal).is_some_and(reference) {
+                    if hevc_kind(nal).is_some_and(reference) {
                         return true;
                     }
                     rest = next;

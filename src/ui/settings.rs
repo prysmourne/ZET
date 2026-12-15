@@ -133,6 +133,13 @@ impl Settings {
         }
         Ok(size)
     }
+    // A profile copied from another Mac must not request a smaller stream
+    // when this device cannot upscale it. Skip probing the GPU when disabled.
+    #[cfg(target_os = "macos")]
+    pub fn with_metalfx_support(mut self, supported: impl FnOnce() -> bool) -> Self {
+        self.metalfx = self.metalfx && supported();
+        self
+    }
     fn read(dir: &Path) -> Result<Self, String> {
         let file = match File::open(dir.join("settings.json")) {
             Ok(f) => f,
@@ -186,6 +193,13 @@ mod tests {
             Ok(StreamSize::Fit(Dimensions::FULL_HD))
         );
         settings.metalfx = true;
+        let unsupported = settings.clone().with_metalfx_support(|| false);
+        assert!(!unsupported.metalfx);
+        assert_eq!(
+            unsupported.stream_size(screen),
+            Ok(StreamSize::Fit(Dimensions::FULL_HD))
+        );
+        settings = settings.with_metalfx_support(|| true);
         assert_eq!(
             settings.stream_size(screen),
             Ok(StreamSize::Fit(Dimensions {

@@ -68,6 +68,13 @@ fn finished<T>(job: &mut Option<Job<T>>) -> Option<Result<T, String>> {
         }
     }
 }
+fn repaint_on_completion(ctx: &Context, mut end: tokio::sync::watch::Receiver<bool>) {
+    let repaint = ctx.clone();
+    tokio::spawn(async move {
+        let _ = end.wait_for(|done| *done).await;
+        repaint.request_repaint();
+    });
+}
 async fn edit_book(edit: Edit) -> Result<Vec<Computer>, String> {
     tokio::task::spawn_blocking(move || {
         address_book::update(&address_book::directory()?, edit).map_err(|e| e.to_string())
@@ -114,14 +121,16 @@ struct HostLaunch {
     previews: Arc<SourcePreview>,
 }
 impl HostLaunch {
-    fn start(&self) -> Result<Host, String> {
-        Host::start_named(
+    fn start(&self, ctx: &Context) -> Result<Host, String> {
+        let host = Host::start_named(
             self.source.clone(),
             self.options.clone(),
             self.identity.clone(),
             self.mode == Mode::Remote,
             self.previews.clone(),
-        )
+        )?;
+        repaint_on_completion(ctx, host.completion());
+        Ok(host)
     }
 }
 #[derive(Default)]
@@ -284,7 +293,12 @@ impl Launcher {
         };
         self.open_dialog(ctx, Dialog::Source(state));
     }
-    fn start_host(&mut self, source: capture::Source, system_audio: bool) -> Result<(), String> {
+    fn start_host(
+        &mut self,
+        ctx: &Context,
+        source: capture::Source,
+        system_audio: bool,
+    ) -> Result<(), String> {
         let s = &self.settings;
         let previews = Arc::new(SourcePreview::new(
             s.share_previews.then(|| source.clone()),
@@ -310,7 +324,8 @@ impl Launcher {
             mode: self.mode,
             previews,
         };
-        self.host = Some(launch.start()?);
+        self.host = Some(launch.start(ctx)?);
+        self.exit = ExitState::Running;
         self.hosting = Some(launch);
         self.preferred_address = None;
         self.trust_checked.clear();
@@ -344,6 +359,8 @@ impl Launcher {
         if let Some(result) = finished(&mut self.preferences) {
             match result {
                 Ok(p) => {
+                    #[cfg(target_os = "macos")]
+                    let p = p.with_metalfx_support(crate::player::Player::metalfx_supported);
                     if let Some(host) = &self.hosting {
                         host.previews.set_interval(p.host_preview_minutes);
                     }
@@ -390,7 +407,7 @@ impl Launcher {
                 {
                     // Keep saved clients reachable when the OS selected the port for this host.
                     config.options.bind = bound;
-                    match config.start() {
+                    match config.start(ctx) {
                         Ok(h) => self.host = Some(h),
                         Err(e) => {
                             self.error = Some(e);
@@ -458,21 +475,37 @@ impl Launcher {
             ctx.request_repaint_after(Duration::from_millis(180));
             return true;
         }
-        let unsaved = self
+        let client_log = self
             .clients
             .values()
             .any(|c| c.session.inspect(|s| s.recording));
-        self.finish_close(ctx, requested, unsaved)
+        let host_log = self.host.as_ref().is_some_and(|h| h.snapshot().recording);
+        self.finish_close(ctx, requested, client_log, host_log)
     }
 
-    fn finish_close(&mut self, ctx: &Context, requested: bool, unsaved: bool) -> bool {
-        if self.exit != ExitState::Unsaved && unsaved {
+    fn finish_close(
+        &mut self,
+        ctx: &Context,
+        requested: bool,
+        client_log: bool,
+        host_log: bool,
+    ) -> bool {
+        if self.exit != ExitState::Unsaved && (client_log || host_log) {
             // The streams have stopped, but a failed autosave still owns the
             // log. Keep Retry save reachable before the user chooses to exit.
             self.stop();
             self.exit = ExitState::Unsaved;
-            self.switch(ctx, Page::Client);
-            self.error = Some("A statistics log could not be saved. Choose Retry save on its computer card, or close Zet again to discard it.".into());
+            self.switch(ctx, if host_log { Page::Host } else { Page::Client });
+            let retry = match (client_log, host_log) {
+                (true, true) => {
+                    "Stop and save on Host and Retry save on the affected computer cards"
+                }
+                (_, true) => "Stop and save on Host",
+                _ => "Retry save on the affected computer cards",
+            };
+            self.error = Some(format!(
+                "Statistics could not be saved. Choose {retry}, or close Zet again to discard unsaved logs."
+            ));
             if requested {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
@@ -540,12 +573,8 @@ impl eframe::App for Launcher {
             });
             return;
         }
-        // A completed handshake or close may arrive while the cards are drawn.
-        let poll_again = self
-            .host
-            .as_ref()
-            .is_some_and(|h| !*h.completion().borrow())
-            || self.clients.values().any(ClientSession::connecting);
+        // A handshake may finish while the cards are drawn.
+        let connecting = self.clients.values().any(ClientSession::connecting);
         egui::TopBottomPanel::top("navigation")
             .exact_height(64.)
             .frame(
@@ -610,7 +639,9 @@ impl eframe::App for Launcher {
             }
             self.draw_dialog(ctx);
         }
-        if poll_again {
+        // Only the Host tab displays pending requests and live statistics.
+        // Completion wakes any tab so the host can immediately accept another client.
+        if connecting || self.page == Page::Host && self.host.is_some() {
             ctx.request_repaint_after(Duration::from_millis(180));
         }
     }
@@ -622,6 +653,20 @@ impl eframe::App for Launcher {
 #[cfg(all(test, feature = "qa", target_os = "macos"))]
 mod tests {
     use super::*;
+
+    fn repaint_delay(app: &mut Launcher, ctx: &Context) -> Duration {
+        // Drain egui's immediate layout passes before checking scheduled work.
+        for _ in 0..5 {
+            let frame = ctx.run(egui::RawInput::default(), |ctx| {
+                eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest());
+            });
+            let delay = frame.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            if !delay.is_zero() {
+                return delay;
+            }
+        }
+        panic!("the launcher kept requesting immediate redraws")
+    }
 
     async fn waiting(host: &Host) -> HostSnapshot {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -659,7 +704,8 @@ mod tests {
                 Err(e) => panic!("could not reserve test port {port}: {e}"),
             }
         }
-        app.start_host(capture::Source::synthetic(), false).unwrap();
+        app.start_host(&ctx, capture::Source::synthetic(), false)
+            .unwrap();
         let host = app.host.as_ref().unwrap();
         let first = waiting(host).await;
         let saved_address = first.addresses[0];
@@ -667,9 +713,20 @@ mod tests {
         assert!(![direct::DEFAULT_PORT, direct::FALLBACK_PORT].contains(&saved_address.port()));
         drop(occupied);
 
+        app.switch(&ctx, Page::Host);
+        assert!(repaint_delay(&mut app, &ctx) <= Duration::from_millis(180));
+        app.switch(&ctx, Page::Client);
+        assert_eq!(repaint_delay(&mut app, &ctx), Duration::MAX);
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let signal = wake.clone();
+        ctx.set_request_repaint_callback(move |_| signal.notify_one());
+        let host = app.host.as_ref().unwrap();
         let mut done = host.completion();
         host.stop(); // The current session ends while the host toggle is still on.
         done.wait_for(|ended| *ended).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), wake.notified())
+            .await
+            .expect("a hidden host must wake the launcher when it finishes");
         app.poll(&ctx);
         let next = waiting(app.host.as_ref().unwrap()).await;
         assert_eq!(next.addresses, first.addresses);
@@ -685,6 +742,8 @@ mod tests {
             .unwrap()
             .is_none()
         );
+        app.switch(&ctx, Page::Host);
+        assert!(repaint_delay(&mut app, &ctx) <= Duration::from_millis(180));
 
         let mut done = app.host.as_ref().unwrap().completion();
         app.stop_host();

@@ -1,7 +1,7 @@
 //! H.264 non-interleaved mode (RFC 6184) and single-stream HEVC (RFC 7798).
 //! A gap may hold later packets for one video frame at 60 Hz. Only complete
 //! access units reach the native decoder. Reference loss requires a random-access picture.
-use super::hevc;
+use super::payload::hevc_kind;
 use crate::video_codec::VideoCodec;
 use crate::video_repair::Decoder;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -24,7 +24,7 @@ const MAX_AU: usize = 16 * 1024 * 1024;
 pub(super) trait Output {
     fn unit(
         &mut self,
-        bytes: &[u8],
+        bytes: &mut Vec<u8>,
         timestamp: u32,
         assembly: Duration,
         is_picture: bool,
@@ -127,6 +127,9 @@ impl Receiver {
 
     pub fn set_rtt(&mut self, rtt: Option<Duration>) {
         self.late_nack = rtt.is_some_and(|rtt| rtt > REORDER);
+        if self.late_nack {
+            self.repair_at = None;
+        }
     }
 
     pub fn repair(&mut self, message: &[u8], at: Instant, output: &mut impl Output) {
@@ -280,17 +283,19 @@ impl Receiver {
             (false, VideoCodec::H264) => matches!(payload, [header, flags, ..]
                 if header & 0x9f == 28 && flags & 0xa0 == 0),
             (false, VideoCodec::H265) => {
-                hevc::kind(payload) == Some(49)
+                hevc_kind(payload) == Some(49)
                     && matches!(payload, [_, _, flags, _, ..] if flags & 0x80 == 0)
             }
             (true, VideoCodec::H264) => {
                 !matches!(payload, [header, ..] if header & 0x9f == 7)
+                    && !matches!(payload, [header, 0x87, ..] if header & 0x9f == 28)
                     && !matches!(payload, [header, _, _, first, ..] if header & 0x9f == 24 && first & 0x9f == 7)
             }
             (true, VideoCodec::H265) => {
-                !matches!(hevc::kind(payload), Some(32))
-                    && !(hevc::kind(payload) == Some(48)
-                        && payload.get(4..).and_then(hevc::kind) == Some(32))
+                !matches!(hevc_kind(payload), Some(32))
+                    && !(hevc_kind(payload) == Some(49) && payload.get(2) == Some(&0xa0))
+                    && !(hevc_kind(payload) == Some(48)
+                        && payload.get(4..).and_then(hevc_kind) == Some(32))
             }
         };
         self.next = Some(if wait { seq.wrapping_sub(1) } else { seq });
@@ -320,7 +325,9 @@ impl Receiver {
             }
             // Rewinding can reveal a missing packet before the retained prefix.
             // drain() cancels this timer immediately if the prefix is contiguous.
-            self.repair_at.get_or_insert(at + NACK_DELAY);
+            if !self.late_nack {
+                self.repair_at.get_or_insert(at + NACK_DELAY);
+            }
             self.unit = Unit {
                 codec: self.unit.codec,
                 ..Unit::default()
@@ -343,7 +350,10 @@ impl Receiver {
                     packet,
                 });
                 self.expires = Some(self.expires.map_or(expires, |old| old.min(expires)));
-                self.repair_at.get_or_insert(at + NACK_DELAY);
+                // Parity and reordered originals can still arrive without a round trip.
+                if !self.late_nack {
+                    self.repair_at.get_or_insert(at + NACK_DELAY);
+                }
             }
             if self.pending.len() >= REORDER_PACKETS {
                 self.expire(output);
@@ -483,7 +493,7 @@ impl Unit {
                     output.recover();
                 } else if !(self.skip_rasl && matches!(self.picture, Some(8 | 9))) {
                     output.unit(
-                        &self.bytes,
+                        &mut self.bytes,
                         timestamp,
                         self.first.unwrap().elapsed(),
                         self.picture.is_some(),
@@ -508,7 +518,7 @@ impl Unit {
                 (1..=5).contains(&kind).then_some(kind)
             }
             VideoCodec::H265 => {
-                let Some(kind) = hevc::kind(nal).filter(|&kind| kind < 48) else {
+                let Some(kind) = hevc_kind(nal).filter(|&kind| kind < 48) else {
                     return false;
                 };
                 (kind <= 31).then_some(kind)
@@ -526,7 +536,7 @@ impl Unit {
 
     fn append(&mut self, payload: &[u8]) -> bool {
         if self.codec == VideoCodec::H265 {
-            return match hevc::kind(payload) {
+            return match hevc_kind(payload) {
                 Some(0..=47) => self.fragment.is_none() && payload.len() > 2 && self.nal(payload),
                 Some(48) => self.aggregate(&payload[2..], 2),
                 Some(49) if payload.len() > 3 => {
@@ -617,8 +627,8 @@ mod tests {
         confirmed: usize,
     }
     impl Output for Frames {
-        fn unit(&mut self, bytes: &[u8], _: u32, _: Duration, _: bool, _: bool) {
-            self.frames.push(bytes.to_vec());
+        fn unit(&mut self, bytes: &mut Vec<u8>, _: u32, _: Duration, _: bool, _: bool) {
+            self.frames.push(std::mem::take(bytes));
         }
         fn loss(&mut self, n: u16) {
             self.lost += n;
@@ -648,6 +658,73 @@ mod tests {
                 ..Default::default()
             },
             payload: data.to_vec().into(),
+        }
+    }
+
+    #[test]
+    fn a_reordered_fragmented_parameter_set_starts_the_first_picture() {
+        use crate::rtc::payload::VideoPayloader;
+        use webrtc::rtp::packetizer::Payloader;
+        for (codec, first, picture) in [(VideoCodec::H264, 0x67, 0x65), (VideoCodec::H265, 64, 40)]
+        {
+            let frame = vec![0, 0, 1, first, 1, 2, 3, 4, 0, 0, 1, picture, 1, 5, 6, 7].into();
+            let parts = VideoPayloader(codec).payload(4, &frame).unwrap();
+            let (mut rx, mut out) = (Receiver::new(codec), Frames::default());
+            let now = Instant::now();
+            for (i, part) in parts.iter().enumerate().rev() {
+                rx.push(
+                    packet(i as u16, 1, i + 1 == parts.len(), part),
+                    now,
+                    &mut out,
+                );
+            }
+            assert_eq!(
+                out.frames,
+                [vec![
+                    0, 0, 0, 5, first, 1, 2, 3, 4, 0, 0, 0, 5, picture, 1, 5, 6, 7
+                ]]
+            );
+            assert_eq!(rx.deadline(), None);
+        }
+    }
+
+    #[test]
+    fn avc_round_trip_keeps_parameter_sets_that_cannot_share_a_packet() {
+        use crate::rtc::payload::VideoPayloader;
+        use webrtc::rtp::packetizer::Payloader;
+        let sps: &[u8] = &[0x67, 1, 2, 0, 0, 3, 1, 4, 5];
+        let pps: &[u8] = &[0x68, 6];
+        let idr: &[u8] = &[0x65, 7, 8, 9, 10, 11, 12, 13, 14, 0, 0];
+        for sets in [vec![sps, pps], vec![sps], vec![pps]] {
+            let mut data = vec![0, 0, 1, 9, 0xf0]; // AUD
+            let mut expected = Vec::new();
+            for nal in sets.iter().copied().chain([idr]) {
+                data.extend_from_slice(&[0, 0, 0, 1]);
+                data.extend_from_slice(nal);
+                expected.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                expected.extend_from_slice(nal);
+            }
+            let frame = data.into();
+            for mtu in [4, 7, 10, 15, 16, 1188] {
+                let packets = VideoPayloader(VideoCodec::H264)
+                    .payload(mtu, &frame)
+                    .unwrap();
+                if sets.len() == 2 && mtu >= 16 {
+                    assert_eq!(packets[0][0], 0x78);
+                }
+                let (mut rx, mut out) = (Receiver::default(), Frames::default());
+                let now = Instant::now();
+                for (i, part) in packets.iter().enumerate() {
+                    assert!(part.len() <= mtu);
+                    rx.push(
+                        packet(i as u16, 1, i + 1 == packets.len(), part),
+                        now,
+                        &mut out,
+                    );
+                }
+                assert_eq!(out.frames, std::slice::from_ref(&expected));
+                assert_eq!(out.repairs, 0);
+            }
         }
     }
 
@@ -951,7 +1028,33 @@ mod tests {
             // A packet reordered within the wait still completes its frame.
             assert_eq!(out.repairs, 0);
             assert_eq!(rx.expires, Some(now + wait));
+            if rtt == slow {
+                assert_eq!(rx.deadline(), rx.expires);
+            }
+            rx.tick(now + NACK_DELAY, &mut out);
+            assert_eq!(out.nacks.len(), usize::from(rtt != slow));
+            rx.push(packet(2, 2, true, &[0x61, 2]), now + NACK_DELAY, &mut out);
+            assert_eq!(out.frames.len(), 4);
+            assert_eq!(out.lost, 0);
         }
+    }
+
+    #[test]
+    fn a_slow_rtt_cancels_only_the_retry_for_an_open_gap() {
+        let (mut rx, mut out) = (Receiver::default(), Frames::default());
+        let now = Instant::now();
+        rx.push(packet(1, 1, true, &[0x65, 1]), now, &mut out);
+        rx.push(packet(3, 3, true, &[0x61, 3]), now, &mut out);
+        assert_eq!(rx.deadline(), Some(now + NACK_DELAY));
+        rx.set_rtt(Some(REORDER * 2));
+        assert_eq!(rx.deadline(), Some(now + REORDER));
+        rx.tick(now + REORDER, &mut out);
+        assert_eq!(out.lost, 1);
+        assert!(out.nacks.is_empty());
+        rx.set_rtt(Some(REORDER / 2));
+        rx.push(packet(5, 5, true, &[0x65, 5]), now + REORDER, &mut out);
+        rx.tick(now + REORDER + NACK_DELAY, &mut out);
+        assert_eq!(out.nacks, [4]);
     }
 
     #[test]

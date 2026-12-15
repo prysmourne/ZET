@@ -138,7 +138,7 @@ impl Launcher {
                 if source.kind() != form.category {
                     return Err("The system returned a different type of source.".into());
                 }
-                self.start_host(source, *form.share_audio())
+                self.start_host(ctx, source, *form.share_audio())
             }) {
                 Ok(()) => close = true,
                 Err(e) => form.error = Some(e),
@@ -519,7 +519,7 @@ mod port_tests {
         let old = host(0, unrelated.path()).await;
         let mut saved = paired.clone();
         saved.address = old.signaling.local_addr();
-        app.computers = edit_book(Edit::Save(saved.clone())).await.unwrap();
+        app.set_computers(edit_book(Edit::Save(saved.clone())).await.unwrap());
         app.connect(&ctx, saved);
         until(|| {
             app.poll(&ctx);

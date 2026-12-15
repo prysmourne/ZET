@@ -1,8 +1,6 @@
 use super::{
     CaptureInterval, HostOptions,
-    bitrate::{
-        AutoProbe, Delivery, MediaRates, QueueDelay, RepairFeedback, auto_ceiling, loss_backoff,
-    },
+    bitrate::{AutoProbe, Delivery, MediaRates, QueueDelay, RepairFeedback, auto_ceiling},
     transport::{SentFrame, Transport},
 };
 use crate::capture::{Stats, Stream};
@@ -33,6 +31,7 @@ pub(super) struct Counters {
     sound: bool,
     protection: Protection,
     backoff: Option<Instant>,
+    clean_report: Option<Instant>,
 }
 
 impl Counters {
@@ -59,6 +58,7 @@ impl Counters {
             sound,
             protection: Protection::Off,
             backoff: None,
+            clean_report: None,
         }
     }
 
@@ -106,16 +106,26 @@ impl Counters {
         self.delivery.observe(now, feedback, self.rtt_ms)
     }
 
+    pub fn can_finish_early(&self, now: Instant) -> bool {
+        self.clean_report
+            .is_some_and(|at| now - at < Duration::from_secs(2))
+            && self.queue.near_baseline(now)
+            && self.protection == Protection::Off
+    }
+
     /// Reacts to transport feedback between the one-second samples.
     pub fn react(&mut self, source: &Stream, rtc: &Transport, now: Instant) {
         let (received, lost) = rtc.take_feedback();
+        if lost != 0 {
+            self.clean_report = None;
+        }
         // Packets sent before the last cut are still reported lost for about an RTT.
         let settle = Duration::from_millis(self.rtt_ms.map_or(0, |ms| ms as u64) + 100)
             .max(Duration::from_millis(500));
         if self.backoff.is_some_and(|at| now - at < settle) {
             return;
         }
-        let Some(budget) = loss_backoff(self.budget, received, lost) else {
+        let Some(budget) = self.queue.loss_backoff(now, self.budget, received, lost) else {
             return;
         };
         self.budget = budget;
@@ -161,12 +171,22 @@ impl Counters {
         let repair_bytes = parity_bytes.saturating_sub(self.prev_repair_bytes);
         self.prev_repair_bytes = parity_bytes;
         // A fast backoff during this interval already answered the same loss.
-        let congested = (loss.is_some_and(|v| v >= 0.02)
-            || write_ms.is_some_and(|ms| ms >= 2000. / f64::from(fps))
-            || self.queue.congested(now))
-            && self
+        let congested = self
+            .backoff
+            .is_none_or(|at| now - at >= Duration::from_secs(1))
+            && (self.queue.take_congestion(now)
+                || loss.is_some_and(|v| v >= 0.02)
+                || write_ms.is_some_and(|ms| ms >= 2000. / f64::from(fps)));
+        if congested
+            || loss.is_some_and(|v| v > 0.)
+            || self
                 .backoff
-                .is_none_or(|at| now - at >= Duration::from_secs(1));
+                .is_some_and(|at| now - at < Duration::from_secs(2))
+        {
+            self.clean_report = None;
+        } else if loss == Some(0.) {
+            self.clean_report = Some(now);
+        }
         if let Some(mbps) = options.bitrate_mbps {
             self.budget =
                 self.probe
@@ -176,7 +196,8 @@ impl Counters {
             // evidence that the video encoder would use a higher quality setting.
             let equivalent = self.bytes.saturating_mul(u64::from(self.budget))
                 / u64::from(self.rates.video.max(1));
-            self.probe.observe(equivalent, self.frames, loss);
+            self.probe
+                .observe(equivalent, self.frames, loss, self.can_finish_early(now));
             self.budget = self.probe.target(
                 now,
                 fps,
@@ -263,6 +284,24 @@ impl Counters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_finish_requires_fresh_loss_and_delay_measurements() {
+        let t = Instant::now();
+        let mut c = Counters::new(t, Stats::default(), 8_000_000, false);
+        c.queue.observe(t, 9.);
+        let t = t + Duration::from_secs(1);
+        c.queue.observe(t, 10.);
+        assert!(!c.can_finish_early(t));
+        c.clean_report = Some(t);
+        assert!(c.can_finish_early(t));
+        assert!(!c.can_finish_early(t + Duration::from_secs(2)));
+        c.protection = Protection::Reference;
+        assert!(!c.can_finish_early(t));
+        c.protection = Protection::Off;
+        c.queue.observe(t, 21.);
+        assert!(!c.can_finish_early(t));
+    }
 
     #[test]
     fn sender_intervals_distinguish_no_packets_no_stamp_and_no_pacing() {

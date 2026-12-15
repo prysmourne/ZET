@@ -168,6 +168,11 @@ impl Controls {
         }
     }
     fn flush_motion(&mut self) {
+        // Keys and buttons flush movement for ordering. An empty flush must
+        // not postpone the first real mouse delta or schedule a timer.
+        if !self.motion.iter().any(|d| d.abs() >= 1.) {
+            return;
+        }
         let mut counts = self.motion;
         Self::delta(&mut counts, 32767, |dx, dy| {
             self.send(json!({"type":"relative","dx":dx,"dy":dy}))
@@ -177,11 +182,8 @@ impl Controls {
     }
     pub fn wakeup(&mut self, now: Instant) -> Option<Instant> {
         if self.next_motion.is_some_and(|t| now >= t) {
-            if self.motion.iter().any(|d| d.abs() >= 1.) {
-                self.flush_motion();
-            } else {
-                self.next_motion = None;
-            }
+            self.next_motion = None;
+            self.flush_motion();
         }
         self.next_motion
     }
@@ -375,6 +377,23 @@ impl Controls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_flush_does_not_delay_motion_or_extend_a_burst() {
+        let mut controls = Controls::default();
+        controls.flush_motion();
+        assert!(controls.next_motion.is_none());
+        controls.motion = [0.5, 0.];
+        controls.flush_motion();
+        assert!(controls.next_motion.is_none());
+        controls.motion[0] += 1.;
+        controls.flush_motion();
+        let due = controls.next_motion.unwrap();
+        controls.flush_motion();
+        assert_eq!(controls.next_motion, Some(due));
+        assert_eq!(controls.wakeup(due), None);
+        assert_eq!(controls.motion, [0.5, 0.]);
+    }
+
     #[test]
     fn movement_preserves_fractional_counts_and_honors_wire_limits() {
         let mut v = [66001.25, -0.5];

@@ -493,8 +493,8 @@ impl Session {
     }
 }
 
-fn enqueue(batch: &mut Vec<Event>, event: Event) {
-    if let Event::Input { grant, event: next } = &event
+fn enqueue(batch: &mut Vec<Event>, mut event: Event) {
+    if let Event::Input { grant, event: next } = &mut event
         && let Some(Event::Input {
             grant: held,
             event: last,
@@ -517,7 +517,7 @@ struct Hooks {
 }
 
 impl Events for Hooks {
-    fn frame(&self, bytes: &[u8], timestamp: u32) -> bool {
+    fn frame(&self, bytes: &mut Vec<u8>, timestamp: u32) -> bool {
         self.player
             .upgrade()
             .is_some_and(|p| p.submit(bytes, timestamp))

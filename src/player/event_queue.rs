@@ -17,8 +17,8 @@ struct Inbox {
 }
 
 impl Inbox {
-    fn push(&mut self, event: Event) {
-        match &event {
+    fn push(&mut self, mut event: Event) {
+        match &mut event {
             Event::Input { grant, event: next } => {
                 if self.reset.is_none()
                     && let Some(Event::Input {
@@ -59,14 +59,15 @@ impl Inbox {
     }
 }
 
-/// Merge adjacent movements within the host's per-event limits.
-pub(crate) fn merge_motion(last: &mut Value, next: &Value) -> bool {
+/// Merge adjacent movements within the host's per-event limits. The caller
+/// discards the next event on success, so its storage can be reused.
+pub(crate) fn merge_motion(last: &mut Value, next: &mut Value) -> bool {
     if last["type"] != next["type"] {
         return false;
     }
     let (axes, limit) = match next["type"].as_str() {
         Some("move") => {
-            last.clone_from(next);
+            *last = next.take();
             return true;
         }
         Some("relative") => (["dx", "dy"], 32767),

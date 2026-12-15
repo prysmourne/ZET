@@ -75,7 +75,11 @@ fn log_link(ui: &mut Ui, path: &std::path::Path) {
 }
 impl Launcher {
     pub(super) fn client_page(&mut self, ui: &mut Ui) {
-        self.gallery.update(ui.ctx(), &self.computers);
+        self.gallery.update(ui.ctx(), |key| {
+            self.clients
+                .get(key)
+                .is_some_and(|client| client.session.inspect(|s| !s.finished))
+        });
         let m = margin(ui);
         Frame::new().inner_margin(m).show(ui, |ui| {
             title(ui, "Computers");
@@ -884,15 +888,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_with_an_unsaved_client_log_returns_to_cards_once() {
+    async fn shutdown_with_unsaved_logs_returns_to_the_retry_action_once() {
         let ctx = Context::default();
         let mut app = Launcher::new(&ctx, SharedModes::default());
-        app.page = Page::Settings;
-        app.exit = ExitState::Stopping;
-        let close = |app: &mut Launcher, requested| {
+        let close = |app: &mut Launcher, client_log, host_log| {
             let mut closing = false;
             let output = ctx.run(RawInput::default(), |ctx| {
-                closing = app.finish_close(ctx, requested, true);
+                closing = app.finish_close(ctx, true, client_log, host_log);
             });
             let cancelled = output.viewport_output[&egui::ViewportId::ROOT]
                 .commands
@@ -900,10 +902,20 @@ mod tests {
                 .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose));
             (closing, cancelled)
         };
-        assert_eq!(close(&mut app, true), (false, true));
-        assert!(app.page == Page::Client && app.exit == ExitState::Unsaved);
-        assert!(app.error.as_ref().unwrap().contains("Retry save"));
-        assert_eq!(close(&mut app, true), (true, false));
+        for (client, host, page) in [
+            (true, false, Page::Client),
+            (false, true, Page::Host),
+            (true, true, Page::Host),
+        ] {
+            app.page = Page::Settings;
+            app.exit = ExitState::Stopping;
+            assert_eq!(close(&mut app, client, host), (false, true));
+            assert!(app.page == page && app.exit == ExitState::Unsaved);
+            let message = app.error.as_ref().unwrap();
+            assert_eq!(message.contains("Retry save"), client);
+            assert_eq!(message.contains("Stop and save"), host);
+            assert_eq!(close(&mut app, client, host), (true, false));
+        }
     }
 
     #[test]

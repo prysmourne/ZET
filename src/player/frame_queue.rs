@@ -3,12 +3,15 @@ use crate::video_codec::VideoCodec;
 use std::collections::VecDeque;
 
 pub(super) const MAX_FRAME: usize = 16 * 1024 * 1024; // Same as the RTP assembler.
+// Retain one ordinary frame allocation, not the peak size of a large keyframe.
+const MAX_SPARE: usize = 1024 * 1024;
 
 /// A blocked decoder can keep at most two access units. Keep codec parameters
 /// from a superseded unit alongside the next random-access picture.
 pub(super) struct FrameQueue {
     codec: VideoCodec,
     pub(super) frames: VecDeque<(Vec<u8>, u32)>,
+    spare: Vec<u8>,
     need_idr: bool,
     skip_rasl: bool,
     pub(super) dropped: u64,
@@ -20,6 +23,7 @@ impl FrameQueue {
         Self {
             codec,
             frames: VecDeque::with_capacity(2),
+            spare: Vec::new(),
             need_idr: false,
             skip_rasl: false,
             dropped: 0,
@@ -27,16 +31,35 @@ impl FrameQueue {
         }
     }
 
+    // Called under the consumer's next dequeue lock, after submission finishes.
+    pub(super) fn recycle(&mut self, mut bytes: Vec<u8>) {
+        if bytes.capacity() <= MAX_SPARE && bytes.capacity() > self.spare.capacity() {
+            bytes.clear();
+            self.spare = bytes;
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn push(&mut self, stamp: u32, bytes: &[u8]) -> bool {
+        self.enqueue(stamp, &mut bytes.to_vec())
+    }
+
+    pub(super) fn enqueue(&mut self, stamp: u32, bytes: &mut Vec<u8>) -> bool {
         if self.closed {
             return false;
         }
         let full = self.frames.len() == 2;
         if !full && !self.need_idr && !self.skip_rasl {
-            self.frames.push_back((bytes.to_vec(), stamp));
+            let mut frame = std::mem::replace(bytes, std::mem::take(&mut self.spare));
+            // Geometric growth during RTP assembly can exceed the slot budget.
+            if frame.capacity() > MAX_FRAME {
+                frame.shrink_to_fit();
+            }
+            self.frames.push_back((frame, stamp));
             return false;
         }
 
+        let bytes = bytes.as_slice();
         let Some((picture, parameters)) = recovery_parts(self.codec, bytes) else {
             self.need_idr = true;
             return true;
@@ -159,6 +182,31 @@ mod tests {
 
     fn packets(q: &FrameQueue) -> Vec<&[u8]> {
         q.frames.iter().map(|(bytes, _)| bytes.as_slice()).collect()
+    }
+
+    #[test]
+    fn normal_delivery_exchanges_buffers_without_copying_or_retaining_large_allocations() {
+        let mut q = FrameQueue::new(VideoCodec::H264);
+        let mut assembled = Vec::new();
+        let mut recycled = None;
+        for stamp in 0..8 {
+            let packet = [0, 0, 0, 2, 0x41, stamp as u8];
+            assembled.extend_from_slice(&packet);
+            let original = assembled.as_ptr();
+            assert!(!q.enqueue(stamp, &mut assembled));
+            let (frame, time) = q.frames.pop_front().unwrap();
+            assert_eq!(frame.as_ptr(), original);
+            assert_eq!(frame, packet);
+            assert_eq!(time, stamp);
+            assert!(assembled.is_empty());
+            if let Some(previous) = recycled {
+                assert_eq!(assembled.as_ptr(), previous);
+            }
+            recycled = Some(original);
+            q.recycle(frame);
+        }
+        q.recycle(Vec::with_capacity(MAX_SPARE + 1));
+        assert_eq!(Some(q.spare.as_ptr()), recycled);
     }
 
     #[test]

@@ -188,9 +188,9 @@ impl Player {
         })
     }
 
-    pub fn submit(&self, bytes: &[u8], stamp: u32) -> bool {
+    pub fn submit(&self, bytes: &mut Vec<u8>, stamp: u32) -> bool {
         let (state, changed) = &*self.outgoing;
-        let recover = state.lock().unwrap().video.push(stamp, bytes);
+        let recover = state.lock().unwrap().video.enqueue(stamp, bytes);
         changed.notify_one();
         recover
     }
@@ -226,9 +226,11 @@ impl Drop for Player {
 
 fn send_packets(queue: &Queue, mut pipe: ChildStdin) -> io::Result<()> {
     let (state, changed) = &**queue;
+    let mut finished = Vec::new();
     loop {
         let (kind, data) = {
             let mut state = state.lock().unwrap();
+            state.video.recycle(finished);
             loop {
                 if state.video.closed {
                     return Ok(());
@@ -243,6 +245,7 @@ fn send_packets(queue: &Queue, mut pipe: ChildStdin) -> io::Result<()> {
         header[1..].copy_from_slice(&(data.len() as u32).to_be_bytes());
         pipe.write_all(&header)?;
         pipe.write_all(&data)?;
+        finished = if kind == FRAME { data } else { Vec::new() };
     }
 }
 

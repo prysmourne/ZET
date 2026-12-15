@@ -22,6 +22,7 @@
                          frame:(void (^)(CVPixelBufferRef image, CMTime time))frame
                        failure:(void (^)(NSString *reason))failure;
 - (BOOL)start:(NSString **)reason;
+- (void)scheduleFrame;
 - (void)stop;
 @end
 

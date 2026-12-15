@@ -261,6 +261,12 @@ struct Game {
     vsync: bool,
 }
 impl Game {
+    fn report_stats(&self) {
+        // A blocked pipe must not keep the decoder from publishing frames.
+        let stats = self.movie.lock().unwrap().stats;
+        reply(Reply::Stats(stats));
+    }
+
     fn open_window(&mut self, event_loop: &ActiveEventLoop) {
         if self.screen.is_some() {
             return;
@@ -379,7 +385,7 @@ impl ApplicationHandler<Notice> for Game {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         if now >= self.next_report {
-            reply(Reply::Stats(self.movie.lock().unwrap().stats));
+            self.report_stats();
             self.next_report = now + Duration::from_millis(250);
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(
@@ -392,7 +398,7 @@ impl ApplicationHandler<Notice> for Game {
         if let Some(screen) = &self.screen {
             self.controls.set_grant(screen, None);
         }
-        reply(Reply::Stats(self.movie.lock().unwrap().stats));
+        self.report_stats();
     }
 }
 

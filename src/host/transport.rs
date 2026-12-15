@@ -7,7 +7,7 @@ use crate::direct_sdp::{ClientVideo, Invitation};
 use crate::input::InputEvent;
 use crate::{
     capture::Frame,
-    rtc::{codecs, hevc::HevcPayloader, motion, opus},
+    rtc::{codecs, motion, opus, payload::VideoPayloader},
     video_codec::VideoCodec,
     video_repair::{self, Protection},
 };
@@ -53,8 +53,7 @@ use webrtc::{
         receiver_report::ReceiverReport,
     },
     rtp::{
-        codecs::h264::H264Payloader,
-        packetizer::{Packetizer, Payloader, new_packetizer},
+        packetizer::{Packetizer, new_packetizer},
         sequence::new_random_sequencer,
     },
     rtp_transceiver::{
@@ -153,6 +152,23 @@ impl Pacer {
             next: now,
             credit: Duration::from_micros((1_000_000 / u64::from(fps)).min(10_000)),
         }
+    }
+
+    // Let an ordinary picture finish a little earlier on a proven clear link.
+    // Never forgive previous wire debt or accelerate a large keyframe. At most
+    // eight more MTUs (5 ms of wire time) can move into the current burst.
+    pub fn prepare(&mut self, now: Instant, fps: u16, bps: u32, bytes: usize, clear: bool) {
+        let period = 1_000_000 / u64::from(fps);
+        let mut micros = period.min(10_000);
+        if clear && self.next <= now && period > micros {
+            let wire = u64::from(bps) * 5 / 4;
+            let extra = (8 * video_repair::RTP_MTU as u64 * 8_000_000 / wire).min(5_000);
+            let limit = period.min(micros + extra);
+            if bytes as u64 <= wire * limit / 8_000_000 {
+                micros = limit;
+            }
+        }
+        self.credit = Duration::from_micros(micros);
     }
 
     fn deadline(self) -> Instant {
@@ -497,17 +513,13 @@ impl Transport {
             .set_remote_description(sdp)
             .await
             .map_err(|e| e.to_string())?;
-        let payloader: Box<dyn Payloader + Send + Sync> = match codec {
-            VideoCodec::H264 => Box::<H264Payloader>::default(),
-            VideoCodec::H265 => Box::new(HevcPayloader),
-        };
         self.packetizer = Some((
             codec,
             Box::new(new_packetizer(
                 video_repair::RTP_MTU,
                 parameters.payload_type,
                 0,
-                payloader,
+                Box::new(VideoPayloader(codec)),
                 Box::new(new_random_sequencer()),
                 90_000,
             )),
@@ -834,6 +846,27 @@ mod tests {
     }
 
     #[test]
+    fn early_finish_is_bounded_and_preserves_wire_debt() {
+        let start = Instant::now();
+        let mut pacer = Pacer::new(start, 60);
+        let bps = 8_000_000;
+        pacer.prepare(start, 60, bps, 16_000, false);
+        assert_eq!(pacer.allowance(start, bps), 12_500);
+        pacer.prepare(start, 60, bps, 16_000, true);
+        assert_eq!(pacer.allowance(start, bps), 18_750);
+        pacer.charge(start, bps, 16_000);
+        pacer.prepare(start, 60, bps, 16_000, true);
+        assert_eq!(pacer.deadline(), start + Duration::from_micros(2_800));
+        let idle = start + Duration::from_secs(1);
+        pacer.prepare(idle, 60, bps, 200_000, true);
+        assert_eq!(pacer.allowance(idle, bps), 12_500);
+        pacer.prepare(idle, 120, bps, 6_000, true);
+        assert_eq!(pacer.credit, Duration::from_micros(8_333));
+        pacer.prepare(idle, 60, 100_000_000, 120_000, true);
+        assert_eq!(pacer.credit.as_micros(), 10_614);
+    }
+
+    #[test]
     fn an_idle_sender_keeps_short_updates_immediate_and_paces_large_pictures() {
         let start = Instant::now();
         let bps = 5_000_000;
@@ -862,8 +895,8 @@ mod tests {
         state: watch::Sender<String>,
     }
     impl Events for Receiver {
-        fn frame(&self, avc: &[u8], stamp: u32) -> bool {
-            let _ = self.pictures.send((avc.to_vec(), stamp));
+        fn frame(&self, avc: &mut Vec<u8>, stamp: u32) -> bool {
+            let _ = self.pictures.send((std::mem::take(avc), stamp));
             false
         }
         fn state(&self, value: &str) {

@@ -13,7 +13,7 @@ use std::{
     fs::File,
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
-        unix::{fs::FileExt, net::UnixStream},
+        unix::net::UnixStream,
     },
     sync::{Arc, Mutex},
 };
@@ -580,6 +580,25 @@ fn shared_memory(conn: &RustConnection, width: u16, height: u16) -> Option<Mutex
     Some(Mutex::new(Shm { seg, file }))
 }
 
+fn read_shm_frame(file: &File, len: usize) -> Result<Vec<u8>, String> {
+    // Read straight into the allocation without zeroing a full surface first.
+    // spare_capacity extends the vector only by the bytes pread initialized.
+    let mut pixels = Vec::with_capacity(len);
+    while pixels.len() < len {
+        let offset = pixels.len() as u64;
+        let n = rustix::io::retry_on_intr(|| {
+            rustix::io::pread(file, rustix::buffer::spare_capacity(&mut pixels), offset)
+        })
+        .map_err(xerr)?;
+        if n == 0 {
+            return Err("Unexpected X11 frame length.".into());
+        }
+    }
+    // Vec may reserve more than requested. Publish only the selected surface.
+    pixels.truncate(len);
+    Ok(pixels)
+}
+
 enum Image<'a> {
     Shared(Cookie<'a, RustConnection, shm::GetImageReply>),
     Socket(Cookie<'a, RustConnection, xproto::GetImageReply>),
@@ -832,10 +851,7 @@ impl Drawable {
                 if cookie.reply().map_err(xerr)?.size as usize != len {
                     return Err("Unexpected X11 frame length.".into());
                 }
-                let mut pixels = vec![0; len];
-                let file = &shared.as_ref().unwrap().file;
-                file.read_exact_at(&mut pixels, 0).map_err(xerr)?;
-                pixels
+                read_shm_frame(&shared.as_ref().unwrap().file, len)?
             }
             Image::Socket(cookie) => cookie.reply().map_err(xerr)?.data,
         };
@@ -1267,6 +1283,18 @@ mod tests {
             assert_eq!(p.status, randr::SetConfig::SUCCESS);
         }
         assert!(capture.grab().is_err());
+    }
+
+    #[test]
+    fn shared_memory_reads_from_start_and_rejects_truncated_pixels() {
+        use std::io::Write;
+        let mut file = tempfile::tempfile().unwrap();
+        let pixels = [0x9a, 0x67, 0x25, 0, 0x12, 0x34, 0x56, 0];
+        file.write_all(&pixels).unwrap();
+        assert_eq!(read_shm_frame(&file, pixels.len()).unwrap(), pixels);
+        assert_eq!(read_shm_frame(&file, 4).unwrap(), &pixels[..4]);
+        file.set_len(4).unwrap();
+        assert!(read_shm_frame(&file, pixels.len()).is_err());
     }
 
     #[test]

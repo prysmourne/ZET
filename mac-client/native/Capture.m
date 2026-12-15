@@ -275,6 +275,10 @@ bool nuv_capture_thumbnail(void *handle, unsigned width, unsigned height, uint8_
 }
 
 @interface NuvCapture : NSObject <SCStreamDelegate, SCStreamOutput> {
+    // Only the serial capture queue touches the most recent screen surface.
+    id _lastScreen;
+    CMTime _screenPTS;
+    BOOL _refreshScheduled, _waitingForRoom;
 @public
     void *context;
     NuvCaptureFrame frame;
@@ -292,12 +296,13 @@ bool nuv_capture_thumbnail(void *handle, unsigned width, unsigned height, uint8_
 @property(nonatomic, strong) id layoutObserver;
 @property(nonatomic, strong) id cameraTap;
 @property(nonatomic, strong) dispatch_queue_t queue;
-@property(nonatomic) uint32_t width, height;
+@property(nonatomic) uint32_t width, height, fps;
 @property(nonatomic) BOOL hevc;
 #ifdef NUVION_CAPTURE_TEST
 @property(nonatomic, strong) dispatch_source_t fixtureTimer;
 #endif
 -(void)consumeImage:(CVImageBufferRef)image time:(CMTime)time;
+-(void)scheduleRefresh;
 @end
 
 @implementation NuvCapture
@@ -376,7 +381,10 @@ bool nuv_capture_thumbnail(void *handle, unsigned width, unsigned height, uint8_
     NSDictionary *info = items && CFArrayGetCount(items) ? (__bridge NSDictionary *)CFArrayGetValueAtIndex(items,0) : nil;
     NSNumber *status = info[SCStreamFrameInfoStatus];
     if (!status || (status.integerValue != SCFrameStatusComplete && status.integerValue != SCFrameStatusStarted)) {
-        if (status.integerValue != SCFrameStatusIdle) atomic_store(&active,false);
+        if (status.integerValue != SCFrameStatusIdle) {
+            atomic_store(&active,false);
+            _lastScreen = nil;
+        }
         return;
     }
     CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample);
@@ -385,9 +393,49 @@ bool nuv_capture_thumbnail(void *handle, unsigned width, unsigned height, uint8_
 -(void)consumeImage:(CVImageBufferRef)image time:(CMTime)time {
     atomic_store(&active,true);
     atomic_fetch_add(&captured,1);
+    if (!_choice.camera && !_desktopStream) {
+        // A newly delivered sample can have been captured just before an idle replay.
+        if (_lastScreen && CMTimeCompare(time,_screenPTS) <= 0)
+            time = CMTimeAdd(_screenPTS,CMTimeMake(1,NSEC_PER_SEC));
+        _lastScreen = (__bridge id)image;
+        _screenPTS = time;
+    }
+    [self encodeImage:image time:time];
+}
+-(BOOL)hasRoom {
     // Each pending encoder callback still needs one slot in the output queue.
     unsigned busy = atomic_load(&inFlight);
-    if (busy >= 2 || room(context) <= busy) return;
+    return busy < 2 && room(context) > busy;
+}
+-(void)scheduleRefresh {
+    // ScreenCaptureKit need not send another image after the desktop goes idle.
+    // Let a fresh sample win for one frame period, then repair on demand only.
+    if (_refreshScheduled || (!_lastScreen && !_desktopStream)) return;
+    _refreshScheduled = YES;
+    __weak NuvCapture *owner = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC/_fps),_queue,^{
+        NuvCapture *host = owner;
+        if (!host || atomic_load(&host->closed)) return;
+        host->_refreshScheduled = NO;
+        if (!atomic_load(&host->active) || (!host->_waitingForRoom && !atomic_load(&host->forceIDR))) return;
+        if (![host hasRoom]) { [host scheduleRefresh]; return; }
+        if (host->_desktopStream) {
+            // Recompose the current tiles, including any newly blanked displays.
+            [host->_desktopStream scheduleFrame];
+        } else if (host->_lastScreen) {
+            if (!host->_waitingForRoom)
+                host->_screenPTS = CMTimeAdd(host->_screenPTS,CMTimeMake(1,(int32_t)host.fps));
+            [host encodeImage:(__bridge CVImageBufferRef)host->_lastScreen time:host->_screenPTS];
+        }
+    });
+}
+-(void)encodeImage:(CVImageBufferRef)image time:(CMTime)time {
+    if (![self hasRoom]) {
+        _waitingForRoom = YES;
+        [self scheduleRefresh];
+        return;
+    }
+    _waitingForRoom = NO;
     double start = CACurrentMediaTime();
     BOOL key = atomic_exchange(&forceIDR,false);
     NSDictionary *props = key ? @{(__bridge id)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES} : nil;
@@ -471,6 +519,18 @@ bool nuv_capture_probe_encoder(uint32_t width, uint32_t height, uint32_t fps, ui
     }
 }
 
+static BOOL cameraFrameDue(CMTime pts, CMTime interval, CMTime *next) {
+    if (CMTIME_IS_VALID(*next)) {
+        if (CMTimeCompare(CMTimeAdd(pts, CMTimeMake(1, 1000)), *next) < 0) return NO;
+        // Keep the output cadence independent of the card's fixed frame rate.
+        // Restarting at each accepted sample would turn 60 -> 50 into 60 -> 30.
+        *next = CMTimeAdd(*next, interval);
+        if (CMTimeCompare(*next, pts) > 0) return YES;
+    }
+    *next = CMTimeAdd(pts, interval);
+    return YES;
+}
+
 static BOOL startCamera(NuvCapture *p, unsigned modeWidth, unsigned modeHeight, unsigned fps,
                         unsigned bitrate, NuvCaptureFit fit, NSString **reason) {
     ZetCamera *camera = p.choice.camera;
@@ -522,9 +582,7 @@ static BOOL startCamera(NuvCapture *p, unsigned modeWidth, unsigned modeHeight, 
         }
         CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
         if (!CMTIME_IS_NUMERIC(pts)) pts = CMClockGetTime(CMClockGetHostTimeClock());
-        if (CMTIME_IS_VALID(next) && CMTimeCompare(CMTimeAdd(pts, CMTimeMake(1, 1000)), next) < 0) return;
-        next = CMTimeAdd(CMTIME_IS_VALID(next) ? CMTimeMaximum(pts, next) : pts, interval);
-        [host consumeImage:image time:pts];
+        if (cameraFrameDue(pts, interval, &next)) [host consumeImage:image time:pts];
     } failure:^(NSString *message) { complete(message); [owner fail:message]; } error:reason];
     if (!p.cameraTap) return NO;
     if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) {
@@ -545,7 +603,7 @@ void *nuv_capture_start(void *selection, unsigned width, unsigned height, unsign
         NuvCapture *p = [NuvCapture new]; p->context=ctx; p->frame=frame; p->room=room; p->failure=failure; p->dropContext=drop;
         NuvCaptureChoice *choice = (__bridge NuvCaptureChoice *)selection;
         p.choice = choice;
-        p.width=width; p.height=height; p.hevc=hevc;
+        p.width=width; p.height=height; p.fps=fps; p.hevc=hevc;
         NSString *reason = nil;
         if (choice.camera) {
             if (!startCamera(p, width, height, fps, bitrate, fit, &reason)) {
@@ -630,6 +688,9 @@ void nuv_capture_stop(void *handle) {
 }
 void nuv_capture_keyframe(void *handle) {
     NuvCapture *p=(__bridge NuvCapture *)handle; atomic_store(&p->forceIDR,true);
+    if (!p.choice.camera) dispatch_async(p.queue,^{
+        if (!atomic_load(&p->closed) && atomic_load(&p->forceIDR)) [p scheduleRefresh];
+    });
 }
 void nuv_capture_bitrate(void *handle,unsigned bps) {
     NuvCapture *p=(__bridge NuvCapture *)handle;

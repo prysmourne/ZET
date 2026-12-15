@@ -273,7 +273,6 @@ impl Drop for Fetch {
 #[derive(Default)]
 struct Card {
     credential: String,
-    seen: u64,
     due: Option<Instant>,
     online: Option<bool>,
     texture: Option<TextureHandle>,
@@ -283,7 +282,6 @@ struct Card {
 #[derive(Default)]
 pub(crate) struct Gallery {
     cards: HashMap<SocketAddr, Card>,
-    revision: u64,
 }
 
 impl Gallery {
@@ -295,22 +293,26 @@ impl Gallery {
         self.cards.get(&address)?.online
     }
 
-    pub(crate) fn update(&mut self, ctx: &Context, computers: &[Computer]) {
-        self.revision = self.revision.wrapping_add(1);
-        for pc in computers {
-            if let Some(credential) = &pc.credential {
-                let card = self.cards.entry(pc.address).or_default();
-                if card.credential != *credential {
-                    *card = Card {
+    pub(crate) fn set_computers(&mut self, computers: &[Computer]) {
+        // Forgetting or re-pairing a PC also cancels its fetch and drops its pixels.
+        let mut previous = std::mem::take(&mut self.cards);
+        self.cards = computers
+            .iter()
+            .filter_map(|pc| {
+                let credential = pc.credential.as_ref()?;
+                let card = previous
+                    .remove(&pc.address)
+                    .filter(|card| card.credential == *credential)
+                    .unwrap_or_else(|| Card {
                         credential: credential.clone(),
                         ..Default::default()
-                    };
-                }
-                card.seen = self.revision;
-            }
-        }
-        // Forgetting or re-pairing a PC also cancels its fetch and drops its pixels.
-        self.cards.retain(|_, card| card.seen == self.revision);
+                    });
+                Some((pc.address, card))
+            })
+            .collect();
+    }
+
+    pub(crate) fn update(&mut self, ctx: &Context, in_use: impl Fn(&str) -> bool) {
         let mut running = 0;
         for (addr, card) in &mut self.cards {
             let Some(fetch) = &mut card.fetch else {
@@ -343,12 +345,13 @@ impl Gallery {
             }
         }
         // Each paired host owns its deadline. Prioritize unchecked cards, then the
-        // earliest deadline, so a slower host cannot starve the other cards.
+        // earliest deadline. A live session already captures the screen. Its
+        // completion wakes the gallery to resume previews at the original deadline.
         for _ in running..PARALLEL_FETCHES {
             let Some((&addr, card)) = self
                 .cards
                 .iter_mut()
-                .filter(|(_, card)| card.fetch.is_none())
+                .filter(|(_, card)| card.fetch.is_none() && !in_use(&card.credential))
                 .min_by_key(|(_, card)| card.due)
             else {
                 break;
@@ -686,9 +689,47 @@ mod tests {
                 },
             );
         }
-        gallery.update(&ctx, &computers);
+        gallery.set_computers(&computers);
+        gallery.update(&ctx, |_| false);
         assert!(gallery.cards[&computers[0].address].fetch.is_some());
         assert!(gallery.cards[&computers[1].address].fetch.is_none());
+    }
+
+    #[tokio::test]
+    async fn gallery_defers_only_active_streams_and_discards_replaced_previews() {
+        let ctx = Context::default();
+        let mut gallery = Gallery::default();
+        let mut computers = [47990, 47991, 47992].map(|port| Computer {
+            name: "Desktop".into(),
+            address: SocketAddr::from(([127, 0, 0, 1], port)),
+            credential: Some(port.to_string()),
+        });
+        gallery.set_computers(&computers);
+        let [first, second, idle] = computers.each_ref().map(|pc| pc.address);
+        let texture = ctx.load_texture(
+            "existing preview",
+            ColorImage::from_rgb([1, 1], &[1, 2, 3]),
+            TextureOptions::LINEAR,
+        );
+        let id = texture.id();
+        gallery.cards.get_mut(&first).unwrap().texture = Some(texture);
+
+        gallery.update(&ctx, |key| matches!(key, "47990" | "47991"));
+        assert!(gallery.cards[&first].fetch.is_none());
+        assert!(gallery.cards[&second].fetch.is_none());
+        assert!(gallery.cards[&idle].fetch.is_some());
+
+        gallery.set_computers(&computers);
+        gallery.update(&ctx, |key| key == "47991");
+        assert_eq!(gallery.texture(first).unwrap().id(), id);
+        assert!(gallery.cards[&first].fetch.is_some());
+        assert!(gallery.cards[&second].fetch.is_none());
+
+        computers[0].credential = Some("replacement".into());
+        gallery.set_computers(&computers[..2]);
+        assert!(gallery.texture(first).is_none());
+        assert!(gallery.cards[&first].fetch.is_none());
+        assert!(!gallery.cards.contains_key(&idle));
     }
 
     #[tokio::test]
@@ -725,12 +766,13 @@ mod tests {
                     ..Default::default()
                 },
             );
-            gallery.update(&ctx, std::slice::from_ref(&computer));
+            gallery.set_computers(std::slice::from_ref(&computer));
+            gallery.update(&ctx, |_| false);
             assert_eq!(gallery.cards[&addr].due, Some(due));
             assert_eq!(gallery.online(addr), Some(online));
             assert_eq!(gallery.texture(addr).is_some(), retained);
         }
-        gallery.update(&ctx, &[]);
+        gallery.set_computers(&[]);
         assert_eq!(gallery.online(addr), None);
     }
 }

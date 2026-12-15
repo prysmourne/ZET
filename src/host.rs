@@ -102,7 +102,8 @@ pub struct HostSnapshot {
     pub control_status: ControlStatus,
     pub control: bool,
     pub tcp_seen: bool,
-    pub stats: Value,
+    // The launcher can take many snapshots between telemetry samples.
+    pub stats: Arc<Value>,
     pub recording: bool,
     pub saved_log: Option<PathBuf>,
 }
@@ -253,7 +254,7 @@ impl Shared {
             capture.add_to(&mut row);
             log.sample(row);
         }
-        self.view.lock().unwrap().stats = value;
+        self.view.lock().unwrap().stats = Arc::new(value);
     }
 }
 
@@ -459,7 +460,7 @@ async fn serve(
             v.phase = HostPhase::Connected;
             v.message = "Client connected. Sharing the selected source.".into();
             let (width, height) = source.dimensions();
-            v.stats = json!({
+            v.stats = Arc::new(json!({
                 "codec": codec.mime(),
                 "width": width,
                 "height": height,
@@ -468,7 +469,7 @@ async fn serve(
                 "targetFps": fps,
                 "videoProfile": options.profile(fps),
                 "videoBitrateLimitMbps": options.bitrate_mbps
-            });
+            }));
         }
         let queue = SessionQueue {
             commands,
@@ -761,6 +762,14 @@ async fn stream(
                 }
             }
             Update::Frame(frame) => {
+                let now = Instant::now();
+                pacer.prepare(
+                    now,
+                    fps,
+                    counters.rates.video,
+                    frame.annex_b.len(),
+                    counters.can_finish_early(now),
+                );
                 sending = Some(Sending(tokio::spawn(rtc.frame(
                     frame,
                     pacer,
@@ -894,7 +903,8 @@ mod tests {
         host.sample(row.clone(), CaptureInterval::new(before, after, 1.0));
         host.record(None);
         let view = host.view.lock().unwrap();
-        assert_eq!(view.stats, row);
+        assert_eq!(*view.stats, row);
+        assert!(Arc::ptr_eq(&view.stats, &view.clone().stats));
         let saved: Value =
             serde_json::from_slice(&std::fs::read(view.saved_log.as_ref().unwrap()).unwrap())
                 .unwrap();

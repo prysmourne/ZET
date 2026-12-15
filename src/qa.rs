@@ -390,5 +390,5 @@ async fn exercise(dir: &Path) -> Result<Value, String> {
     } else {
         "screen-captured-window"
     };
-    Ok(json!({"source":fixture, "host":stats, "client":client}))
+    Ok(json!({"source":fixture, "host":stats.as_ref(), "client":client}))
 }

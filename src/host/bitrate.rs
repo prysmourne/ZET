@@ -65,6 +65,7 @@ impl Delivery {
 pub(super) struct QueueDelay {
     samples: VecDeque<(Instant, f64)>,
     rising: u8,
+    near_floor: bool,
 }
 
 impl QueueDelay {
@@ -81,6 +82,7 @@ impl QueueDelay {
             .iter()
             .map(|(_, ms)| *ms)
             .fold(rtt_ms, f64::min);
+        self.near_floor = !self.samples.is_empty() && rtt_ms <= floor + 5.;
         self.rising = if rtt_ms > floor + (floor * 0.5).max(15.) {
             self.rising.saturating_add(1)
         } else {
@@ -89,25 +91,50 @@ impl QueueDelay {
         self.samples.push_back((now, rtt_ms));
     }
 
-    pub fn congested(&self, now: Instant) -> bool {
-        self.rising >= 2
-            && self
-                .samples
-                .back()
-                .is_some_and(|(at, _)| now - *at < Duration::from_secs(2))
+    fn fresh(&self, now: Instant) -> bool {
+        self.samples
+            .back()
+            .is_some_and(|(at, _)| now - *at < Duration::from_secs(2))
     }
-}
 
-/// Transport-wide feedback arrives every 100 ms, long before a ping can show
-/// queue growth. Back off at once on loss in one short window, by at most 30%.
-pub(super) fn loss_backoff(bps: u32, received: u32, lost: u32) -> Option<u32> {
-    let total = received.saturating_add(lost);
-    if total < 20 {
-        return None;
+    pub fn near_baseline(&self, now: Instant) -> bool {
+        self.near_floor && self.fresh(now)
     }
-    let loss = f64::from(lost) / f64::from(total);
-    let next = (f64::from(bps) * (1. - loss / 2.).max(0.7)).round() as u32;
-    (loss >= 0.05 && bps > AUTO_FLOOR).then(|| next.max(AUTO_FLOOR))
+
+    pub fn take_congestion(&mut self, now: Instant) -> bool {
+        let congested = self.rising >= 2 && self.fresh(now);
+        if congested {
+            // A ping sent before the cut may still be queued. Require two
+            // fresh replies before reducing the budget again for delay alone.
+            self.rising = 0;
+        }
+        congested
+    }
+
+    /// Transport-wide feedback arrives every 100 ms. Loss alone can be a
+    /// short burst. With a growing queue, use the full bounded cut to make
+    /// room for audio before waiting another RTT for feedback.
+    pub fn loss_backoff(
+        &mut self,
+        now: Instant,
+        bps: u32,
+        received: u32,
+        lost: u32,
+    ) -> Option<u32> {
+        let total = received.saturating_add(lost);
+        if total < 20 || bps <= AUTO_FLOOR {
+            return None;
+        }
+        let loss = f64::from(lost) / f64::from(total);
+        if loss < 0.05 {
+            return None;
+        }
+        let queued = self.rising != 0 && self.fresh(now);
+        self.rising = 0;
+        let reduction = if queued { 0.3 } else { (loss / 2.).min(0.3) };
+        let next = (f64::from(bps) * (1. - reduction)).round() as u32;
+        Some(next.max(AUTO_FLOOR))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -160,6 +187,7 @@ pub(super) struct AutoProbe {
     bytes: u64,
     frames: u64,
     active_samples: u8,
+    clear_samples: u8,
     reported: bool,
 }
 
@@ -170,17 +198,23 @@ impl AutoProbe {
             bytes: 0,
             frames: 0,
             active_samples: 0,
+            clear_samples: 0,
             reported: false,
         }
     }
 
-    pub fn observe(&mut self, bytes: u64, frames: u64, loss: Option<f64>) {
+    pub fn observe(&mut self, bytes: u64, frames: u64, loss: Option<f64>, clear: bool) {
         self.bytes += bytes;
         self.frames += frames;
         if frames != 0 {
             self.active_samples = self.active_samples.saturating_add(1);
         }
         self.reported |= loss.is_some();
+        self.clear_samples = if frames > 1 && clear && loss == Some(0.) {
+            self.clear_samples.saturating_add(1)
+        } else {
+            0
+        };
     }
 
     pub fn target(
@@ -196,7 +230,9 @@ impl AutoProbe {
             (bps * 2 / 3).max(AUTO_FLOOR).min(ceiling)
         } else if bps > ceiling {
             ceiling
-        } else if elapsed >= AUTO_PROBE {
+        } else if elapsed >= AUTO_PROBE || (self.clear_samples >= 2 && elapsed >= AUTO_PROBE / 2) {
+            // Two consecutive clean reports near the RTT floor allow a faster
+            // probe. The demand, growth and resolution limits stay the same.
             // The encoder apportions bits over its configured frame rate. At 13 out of
             // 60 FPS it can exhaust its per-picture allowance using only 22% of the
             // nominal bitrate. Isolated keyframes on an idle screen do not justify a probe.
@@ -285,23 +321,58 @@ mod tests {
         let mut queue = QueueDelay::default();
         queue.observe(t, 8.);
         queue.observe(t + Duration::from_secs(1), 40.);
-        assert!(!queue.congested(t + Duration::from_secs(1)));
+        assert!(!queue.take_congestion(t + Duration::from_secs(1)));
         queue.observe(t + Duration::from_secs(2), 44.);
-        assert!(queue.congested(t + Duration::from_secs(2)));
+        assert!(queue.take_congestion(t + Duration::from_secs(2)));
         queue.observe(t + Duration::from_secs(3), 9.);
-        assert!(!queue.congested(t + Duration::from_secs(3)));
+        assert!(!queue.take_congestion(t + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn a_delay_cut_cannot_reuse_the_same_rtt_reports() {
+        let t = Instant::now();
+        let mut queue = QueueDelay::default();
+        queue.observe(t, 11.);
+        queue.observe(t + Duration::from_secs(1), 90.);
+        queue.observe(t + Duration::from_secs(2), 119.);
+        assert!(queue.take_congestion(t + Duration::from_secs(2)));
+        assert!(!queue.take_congestion(t + Duration::from_secs(3)));
+        queue.observe(t + Duration::from_secs(3), 85.);
+        assert!(!queue.take_congestion(t + Duration::from_secs(3)));
+        queue.observe(t + Duration::from_secs(4), 80.);
+        assert!(queue.take_congestion(t + Duration::from_secs(4)));
     }
 
     #[test]
     fn short_window_loss_backs_off_in_bounded_steps() {
-        assert_eq!(loss_backoff(8_000_000, 100, 0), None);
-        assert_eq!(loss_backoff(8_000_000, 97, 3), None);
+        let t = Instant::now();
+        let mut queue = QueueDelay::default();
+        assert_eq!(queue.loss_backoff(t, 8_000_000, 100, 0), None);
+        assert_eq!(queue.loss_backoff(t, 8_000_000, 97, 3), None);
         // Too few packets in the window to judge.
-        assert_eq!(loss_backoff(8_000_000, 10, 9), None);
-        assert_eq!(loss_backoff(8_000_000, 90, 10), Some(7_600_000));
-        assert_eq!(loss_backoff(8_000_000, 20, 80), Some(5_600_000));
-        assert_eq!(loss_backoff(1_200_000, 50, 50), Some(AUTO_FLOOR));
-        assert_eq!(loss_backoff(AUTO_FLOOR, 50, 50), None);
+        assert_eq!(queue.loss_backoff(t, 8_000_000, 10, 9), None);
+        assert_eq!(queue.loss_backoff(t, 8_000_000, 90, 10), Some(7_600_000));
+        assert_eq!(queue.loss_backoff(t, 8_000_000, 20, 80), Some(5_600_000));
+        assert_eq!(queue.loss_backoff(t, 1_200_000, 50, 50), Some(AUTO_FLOOR));
+        assert_eq!(queue.loss_backoff(t, AUTO_FLOOR, 50, 50), None);
+    }
+
+    #[test]
+    fn only_a_fresh_delay_spike_accelerates_a_loss_cut_once() {
+        let t = Instant::now();
+        let mut queue = QueueDelay::default();
+        queue.observe(t, 11.);
+        let t = t + Duration::from_secs(1);
+        queue.observe(t, 46.);
+        assert_eq!(queue.loss_backoff(t, 8_000_000, 98, 2), None);
+        assert_eq!(queue.loss_backoff(t, 8_000_000, 90, 10), Some(5_600_000));
+        assert_eq!(queue.loss_backoff(t, 8_000_000, 90, 10), Some(7_600_000));
+        queue.observe(t + Duration::from_secs(1), 80.);
+        assert!(!queue.take_congestion(t + Duration::from_secs(1)));
+        assert_eq!(
+            queue.loss_backoff(t + Duration::from_secs(3), 8_000_000, 90, 10),
+            Some(7_600_000)
+        );
     }
 
     #[test]
@@ -328,12 +399,32 @@ mod tests {
     }
 
     #[test]
+    fn fast_probe_needs_two_clean_active_intervals_and_sustained_demand() {
+        let start = Instant::now();
+        let initial = 8_000_000;
+        for (first_loss, clear, frames, bytes, expected) in [
+            (Some(0.), true, 60, 900_000, 10_000_000),
+            (Some(0.), true, 60, 100_000, initial),
+            (Some(0.), true, 1, 150_000, initial),
+            (Some(0.), false, 60, 900_000, initial),
+            (Some(0.01), true, 60, 900_000, initial),
+            (None, true, 60, 900_000, initial),
+        ] {
+            let mut probe = AutoProbe::new(start);
+            probe.observe(bytes, frames, first_loss, clear);
+            probe.observe(bytes, frames, Some(0.), true);
+            let now = start + AUTO_PROBE / 2;
+            assert_eq!(probe.target(now, 60, initial, 12_000_000, false), expected);
+        }
+    }
+
+    #[test]
     fn auto_recovers_at_thirteen_actual_frames_per_second_on_a_healthy_route() {
         let start = Instant::now();
         let mut probe = AutoProbe::new(start);
         for second in 1..=4 {
             // 570 kbit/s on a 2.5 Mbit/s nominal encoder, matching a busy 13/60 FPS source.
-            probe.observe(71_250, 13, Some(0.));
+            probe.observe(71_250, 13, Some(0.), false);
             let next = probe.target(
                 start + Duration::from_secs(second),
                 60,
@@ -350,7 +441,7 @@ mod tests {
         let start = Instant::now();
         let mut probe = AutoProbe::new(start);
         for _ in 0..4 {
-            probe.observe(115_000, 1, Some(0.));
+            probe.observe(115_000, 1, Some(0.), false);
         }
         assert_eq!(
             probe.target(start + AUTO_PROBE, 60, AUTO_FLOOR, 16_000_000, false),
@@ -358,7 +449,7 @@ mod tests {
         );
 
         // One large IDR in a single update on a quiet desktop is not sustained demand.
-        probe.observe(600_000, 1, Some(0.));
+        probe.observe(600_000, 1, Some(0.), false);
         assert_eq!(
             probe.target(start + 2 * AUTO_PROBE, 60, AUTO_FLOOR, 16_000_000, false),
             AUTO_FLOOR
@@ -373,15 +464,15 @@ mod tests {
         let ceiling = auto_ceiling(1920, 1080, 200);
         for second in 1..=8 {
             // 60 pictures/s and 1.9 Mbit/s with a nominal 200 FPS encoder.
-            probe.observe(237_500, 60, (second == 5).then_some(0.));
+            probe.observe(237_500, 60, (second == 5).then_some(0.), false);
             let now = start + Duration::from_secs(second);
             let rate = probe.target(now, 200, cap, ceiling, false);
             assert_eq!(rate, if second == 8 { 5_000_000 } else { cap });
         }
         let now = start + Duration::from_secs(9);
-        probe.observe(237_500, 60, Some(0.1));
+        probe.observe(237_500, 60, Some(0.1), false);
         assert_eq!(probe.target(now, 200, 5_000_000, ceiling, true), 3_333_333);
-        probe.observe(237_500, 60, Some(0.));
+        probe.observe(237_500, 60, Some(0.), false);
         assert_eq!(
             probe.target(now + Duration::from_secs(1), 200, cap, ceiling, false),
             cap
@@ -393,7 +484,7 @@ mod tests {
         let start = Instant::now();
         let end = start + AUTO_PROBE;
         let mut probe = AutoProbe::new(start);
-        probe.observe(35_000, 1, Some(0.));
+        probe.observe(35_000, 1, Some(0.), false);
         assert_eq!(
             probe.target(end, 200, 4_000_000, 40_000_000, false),
             4_000_000

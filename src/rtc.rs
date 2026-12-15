@@ -2,9 +2,9 @@
 //! Video and optional Opus have independent receive paths. Input requires
 //! the current host-issued grant on the authenticated control channel.
 pub(crate) mod codecs;
-pub(crate) mod hevc;
 pub(crate) mod motion;
 pub(crate) mod opus;
+pub(crate) mod payload;
 mod video;
 
 use crate::{
@@ -48,8 +48,9 @@ const KEYFRAME_RETRY_MIN: Duration = Duration::from_millis(100);
 const KEYFRAME_RETRY_MAX: Duration = Duration::from_millis(500);
 
 pub trait Events: Send + Sync + 'static {
+    /// The player may exchange the completed unit for reusable assembly storage.
     /// Return true if the decoder needs a fresh keyframe.
-    fn frame(&self, length_prefixed_nals: &[u8], timestamp90k: u32) -> bool;
+    fn frame(&self, length_prefixed_nals: &mut Vec<u8>, timestamp90k: u32) -> bool;
     fn state(&self, state: &str);
     fn grant(&self, id: Option<String>);
 }
@@ -780,7 +781,7 @@ struct Video(Arc<State>, bool);
 impl video::Output for Video {
     fn unit(
         &mut self,
-        bytes: &[u8],
+        bytes: &mut Vec<u8>,
         stamp: u32,
         elapsed: Duration,
         is_picture: bool,

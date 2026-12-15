@@ -121,12 +121,7 @@ impl Launcher {
                 session.set_vsync(self.settings.vsync);
                 #[cfg(target_os = "macos")]
                 session.set_metalfx(self.settings.metalfx);
-                let mut end = session.completion();
-                let repaint = ctx.clone();
-                tokio::spawn(async move {
-                    let _ = end.wait_for(|done| *done).await;
-                    repaint.request_repaint();
-                });
+                repaint_on_completion(ctx, session.completion());
                 self.clients.insert(
                     key.clone(),
                     ClientSession {
@@ -150,6 +145,7 @@ impl Launcher {
                 .any(|pc| pc.credential.as_ref() == Some(key))
                 || !client.card().can_connect()
         });
+        self.gallery.set_computers(&computers);
         self.computers = computers;
     }
 

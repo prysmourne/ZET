@@ -1,5 +1,5 @@
 //! One owner of the Cocoa window. Objective-C keeps callback context valid until
-//! destroy returns. Frames are copied into a bounded queue and submitted by one
+//! destroy returns. Frames move into a bounded queue and are submitted by one
 //! thread, because a submission can wait for a decode slot.
 use std::{
     ffi::{CStr, CString, c_char, c_void},
@@ -102,9 +102,11 @@ fn decode(
     stop: watch::Sender<Option<String>>,
 ) {
     let (queue, changed) = &*frames;
+    let mut finished = Vec::new();
     loop {
         let (bytes, stamp) = {
             let mut queue = queue.lock().unwrap();
+            queue.recycle(finished);
             loop {
                 if queue.closed {
                     return;
@@ -117,6 +119,7 @@ fn decode(
         };
         let status =
             unsafe { nuv_player_submit(player.0.as_ptr(), bytes.as_ptr(), bytes.len(), stamp) };
+        finished = bytes;
         if status < 0 {
             stop_once(&stop, "Hardware video decoding failed.".into());
         } else if status == 1 {
@@ -182,9 +185,9 @@ impl Player {
         );
         Ok(player)
     }
-    pub fn submit(&self, bytes: &[u8], timestamp: u32) -> bool {
+    pub fn submit(&self, bytes: &mut Vec<u8>, timestamp: u32) -> bool {
         let (queue, changed) = &*self.frames;
-        let recover = queue.lock().unwrap().push(timestamp, bytes);
+        let recover = queue.lock().unwrap().enqueue(timestamp, bytes);
         changed.notify_one();
         recover
     }

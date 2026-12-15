@@ -14,6 +14,23 @@ void *nuv_capture_test_camera(void) {
     return (__bridge_retained void *)choice;
 }
 
+// Simulate a screen that stops changing while the consumer is backpressured.
+void nuv_capture_test_pause(void *handle) {
+    NuvCapture *host = (__bridge NuvCapture *)handle;
+    dispatch_sync(host.queue,^{
+        dispatch_source_cancel(host.fixtureTimer);
+        host.fixtureTimer = nil;
+    });
+}
+
+unsigned nuv_capture_test_camera_rate(unsigned source, unsigned target) {
+    CMTime next = kCMTimeInvalid, interval = CMTimeMake(1, (int32_t)target);
+    unsigned accepted = 0;
+    for (unsigned i = 0; i < source; i++)
+        if (cameraFrameDue(CMTimeMake(i, (int32_t)source), interval, &next)) accepted++;
+    return accepted;
+}
+
 enum { tileSide = 512 };
 
 // Tile once before the timed run. The two planes contain edges, gradients and

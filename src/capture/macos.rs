@@ -574,6 +574,25 @@ mod tests {
     }
 
     #[cfg(feature = "qa")]
+    #[test]
+    fn fixed_rate_camera_preserves_fractional_frame_cadence() {
+        unsafe extern "C" {
+            fn nuv_capture_test_camera_rate(source: u32, target: u32) -> u32;
+        }
+        for (source, target) in [
+            (60, 50),
+            (50, 30),
+            (120, 90),
+            (240, 144),
+            (60, 30),
+            (30, 60),
+        ] {
+            let count = unsafe { nuv_capture_test_camera_rate(source, target) };
+            assert_eq!(count, source.min(target), "{source} Hz at {target} FPS");
+        }
+    }
+
+    #[cfg(feature = "qa")]
     #[tokio::test]
     #[ignore = "uses the macOS hardware H.264 encoder with generated camera buffers"]
     async fn camera_preview_during_video_uses_the_selected_source_without_granting_input() {
@@ -634,6 +653,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a hardware H.264 encoder; uses generated pixels"]
     async fn full_output_queue_stops_encoding_until_the_consumer_resumes() {
+        unsafe extern "C" {
+            fn nuv_capture_test_pause(handle: *mut c_void);
+        }
         let config = Config {
             codec: VideoCodec::H264,
             limit: None,
@@ -652,12 +674,26 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            // No new capture can rescue the last update or supply the requested IDR.
+            unsafe { nuv_capture_test_pause(stream.handle.as_ptr()) };
+            let captured = stream.stats().captured_frames;
             for _ in 0..3 {
                 stream.next_frame().await.unwrap();
             }
+            stream.request_keyframe();
+            let key = stream.next_frame().await.unwrap();
+            assert!(
+                key.annex_b
+                    .windows(5)
+                    .any(|nal| { nal.starts_with(&[0, 0, 0, 1]) && nal[4] & 0x1f == 5 })
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let stats = stream.stats();
+            assert_eq!(stats.captured_frames, captured);
+            assert_eq!(stats.encoded_frames, 4, "an idle desktop must stay idle");
         })
         .await
-        .expect("capture must resume as soon as a video queue slot opens");
+        .expect("an idle desktop must recover its last update and answer a keyframe request");
     }
 
     #[cfg(feature = "qa")]

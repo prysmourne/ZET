@@ -25,6 +25,7 @@ pub const BITRATE_BPS: u32 = 128_000;
 const PERIOD: Duration = Duration::from_millis(10);
 const PREBUFFER: Duration = Duration::from_millis(20);
 const MAX_AGE: Duration = Duration::from_millis(80);
+const PLAYBACK_QUEUE: usize = 12;
 // CBR makes the payload and the audio reservation in the link budget agree.
 const PACKET_BYTES: usize = BITRATE_BPS as usize * FRAMES / (8 * RATE as usize);
 
@@ -174,7 +175,7 @@ pub struct Playback {
 
 impl Playback {
     pub fn start() -> Result<Self, String> {
-        let (packets, rx) = sync::sync_channel(12);
+        let (packets, rx) = sync::sync_channel(PLAYBACK_QUEUE);
         let stats = Arc::<Counters>::default();
         let worker = Arc::clone(&stats);
         thread::Builder::new()
@@ -215,6 +216,31 @@ impl Drop for Playback {
     }
 }
 
+// Drain the packets already waiting at the speaker deadline before asking Opus
+// to conceal a gap. Limit each pass so a busy sender cannot starve the device.
+fn feed_playout(
+    jitter: &mut playout::Jitter,
+    packets: impl Iterator<Item = (Instant, Packet)>,
+    now: Instant,
+    stats: &Counters,
+) -> Option<Instant> {
+    let mut prime = None;
+    let mut dropped = 0;
+    for (received, packet) in packets.take(PLAYBACK_QUEUE) {
+        if now.saturating_duration_since(received) > MAX_AGE {
+            dropped += 1;
+        } else if jitter.push(packet) {
+            // Opening the output device may already have consumed the prebuffer.
+            prime = Some((received + PREBUFFER).max(now));
+        }
+    }
+    dropped += jitter.take_drops();
+    if dropped != 0 {
+        stats.dropped.fetch_add(dropped, Ordering::Relaxed);
+    }
+    prime
+}
+
 fn play(rx: sync::Receiver<(Instant, Packet)>, stats: &Counters) -> Result<(), String> {
     if stats.stopped.load(Ordering::Acquire) {
         return Ok(());
@@ -244,6 +270,10 @@ fn play(rx: sync::Receiver<(Instant, Packet)>, stats: &Counters) -> Result<(), S
                     .dropped
                     .fetch_add(jitter.take_drops(), Ordering::Relaxed);
                 deadline = None;
+                continue;
+            }
+            if let Some(next) = feed_playout(&mut jitter, rx.try_iter(), now, stats) {
+                deadline = Some(next);
                 continue;
             }
             let result = jitter.render(&mut pcm).map_err(|e| e.to_string())?;
@@ -276,15 +306,9 @@ fn play(rx: sync::Receiver<(Instant, Packet)>, stats: &Counters) -> Result<(), S
                 Err(_) => break,
             }
         };
-        if item.0.elapsed() > MAX_AGE {
-            stats.dropped.fetch_add(1, Ordering::Relaxed);
-        } else {
-            if jitter.push(item.1) {
-                deadline = Some(Instant::now() + PREBUFFER);
-            }
-            stats
-                .dropped
-                .fetch_add(jitter.take_drops(), Ordering::Relaxed);
+        if let Some(next) = feed_playout(&mut jitter, std::iter::once(item), Instant::now(), stats)
+        {
+            deadline = Some(next);
         }
     }
     Ok(())
@@ -317,6 +341,44 @@ fn verifies_tone(pcm: &[i16; SAMPLES]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speaker_startup_counts_towards_prebuffer_and_pending_audio_beats_concealment() {
+        let mut enc = encoder().unwrap();
+        let tone = test_tone();
+        let mut packet = |stamp| {
+            let mut p = Packet::default();
+            p.header.timestamp = stamp;
+            p.payload = enc.encode_vec(&tone, PACKET_BYTES).unwrap().into();
+            p
+        };
+        let first = packet(0);
+        let second = packet(FRAMES as u32);
+        let stats = Counters::default();
+        let start = Instant::now();
+        let mut jitter = playout::Jitter::new().unwrap();
+        let due = feed_playout(
+            &mut jitter,
+            std::iter::once((start, second)),
+            start + PERIOD,
+            &stats,
+        );
+        assert_eq!(due, Some(start + PREBUFFER));
+        let (tx, rx) = sync::sync_channel(PLAYBACK_QUEUE);
+        tx.send((start + PERIOD, first)).unwrap();
+        assert_eq!(
+            feed_playout(&mut jitter, rx.try_iter(), due.unwrap(), &stats),
+            None
+        );
+        for _ in 0..2 {
+            assert!(!jitter.render(&mut [0; SAMPLES]).unwrap().concealed);
+        }
+        jitter.clear();
+        let ready = start + PREBUFFER + PERIOD;
+        let onset = std::iter::once((start, packet(RATE)));
+        assert_eq!(feed_playout(&mut jitter, onset, ready, &stats), Some(ready));
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn capture_clock_preserves_device_batches_and_resumes_after_silence() {
