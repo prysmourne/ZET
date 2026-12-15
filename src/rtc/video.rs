@@ -1,6 +1,9 @@
 //! H.264 non-interleaved mode (RFC 6184) and single-stream HEVC (RFC 7798).
 //! A gap may hold later packets for one video frame at 60 Hz. Only complete
 //! access units reach the native decoder. Reference loss requires a random-access picture.
+#[cfg(all(feature = "qa", target_os = "macos"))]
+pub(crate) mod udp;
+
 use super::payload::hevc_kind;
 use crate::video_codec::VideoCodec;
 use crate::video_repair::Decoder;
@@ -475,33 +478,37 @@ impl Unit {
                 self.synced = false;
                 output.recover();
             } else {
-                let random_access = match (self.codec, self.picture) {
-                    (VideoCodec::H264, Some(5)) => {
-                        self.synced = true;
-                        true
-                    }
-                    (VideoCodec::H265, Some(irap @ 16..=21)) => {
-                        // An open-GOP leading RASL can reference pictures
-                        // preceding a newly joined CRA or any broken link.
-                        self.skip_rasl = !self.synced || irap <= 18;
-                        self.synced = true;
-                        true
-                    }
-                    _ => false,
-                };
-                if self.picture.is_some() && !self.synced {
-                    output.recover();
-                } else if !(self.skip_rasl && matches!(self.picture, Some(8 | 9))) {
-                    output.unit(
-                        &mut self.bytes,
-                        timestamp,
-                        self.first.unwrap().elapsed(),
-                        self.picture.is_some(),
-                        random_access,
-                    );
-                }
+                self.emit(timestamp, self.first.unwrap().elapsed(), output);
             }
             self.stamp = None;
+        }
+    }
+
+    fn emit(&mut self, timestamp: u32, elapsed: Duration, output: &mut impl Output) {
+        let random_access = match (self.codec, self.picture) {
+            (VideoCodec::H264, Some(5)) => {
+                self.synced = true;
+                true
+            }
+            (VideoCodec::H265, Some(irap @ 16..=21)) => {
+                // An open-GOP leading RASL can reference pictures
+                // preceding a newly joined CRA or any broken link.
+                self.skip_rasl = !self.synced || irap <= 18;
+                self.synced = true;
+                true
+            }
+            _ => false,
+        };
+        if self.picture.is_some() && !self.synced {
+            output.recover();
+        } else if !(self.skip_rasl && matches!(self.picture, Some(8 | 9))) {
+            output.unit(
+                &mut self.bytes,
+                timestamp,
+                elapsed,
+                self.picture.is_some(),
+                random_access,
+            );
         }
     }
 
@@ -617,10 +624,10 @@ mod tests {
     use webrtc::rtp::header::Header;
 
     #[derive(Default)]
-    struct Frames {
-        frames: Vec<Vec<u8>>,
-        lost: u16,
-        repairs: usize,
+    pub(super) struct Frames {
+        pub(super) frames: Vec<Vec<u8>>,
+        pub(super) lost: u16,
+        pub(super) repairs: usize,
         nacks: Vec<u16>,
         filled: usize,
         fec: usize,

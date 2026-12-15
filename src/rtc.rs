@@ -6,6 +6,8 @@ pub(crate) mod motion;
 pub(crate) mod opus;
 pub(crate) mod payload;
 mod video;
+#[cfg(all(feature = "qa", target_os = "macos"))]
+pub(crate) use video::udp;
 
 use crate::{
     audio, capture::WindowsCaptureApi, input::ControlStatus, video_codec::VideoCodec, video_repair,
@@ -302,6 +304,15 @@ impl Peer {
             .await
             .ok_or("Could not create the WebRTC answer.")?;
         Ok((peer, answer.sdp))
+    }
+
+    #[cfg(all(feature = "qa", target_os = "macos"))]
+    pub async fn read_udp(self: Arc<Self>, reader: udp::Reader, codec: VideoCodec) {
+        self.state.stats.lock().unwrap().codec = Some(codec);
+        let mut output = Video(self.state.clone(), false);
+        if reader.run(codec, &mut output).await.is_err() {
+            self.state.end_remote("failed");
+        }
     }
 
     pub fn stats(&self) -> RtcStats {
@@ -794,6 +805,8 @@ impl video::Output for Video {
             self.0.recovery.lock().unwrap().take();
         }
         if is_picture {
+            #[cfg(all(feature = "qa", target_os = "macos"))]
+            udp::assembled(stamp);
             let mut stats = self.0.stats.lock().unwrap();
             stats.frames_received += 1;
             stats.buffer_total_ms += elapsed.as_secs_f64() * 1000.;

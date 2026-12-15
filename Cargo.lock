@@ -6163,6 +6163,7 @@ dependencies = [
  "opus",
  "raw-window-handle",
  "reqwest",
+ "ring",
  "roxmltree",
  "rustix 1.1.6",
  "serde",

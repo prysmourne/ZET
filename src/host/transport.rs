@@ -205,6 +205,8 @@ pub(super) struct CompletedFrame {
 }
 
 pub(super) struct Transport {
+    #[cfg(all(feature = "qa", target_os = "macos"))]
+    pub(super) udp: Option<crate::rtc::udp::Sender>,
     pc: Arc<RTCPeerConnection>,
     channel: Arc<RTCDataChannel>,
     track: Arc<ScreenTrack>,
@@ -447,6 +449,8 @@ impl Transport {
             track,
             hevc_available,
             sound,
+            #[cfg(all(feature = "qa", target_os = "macos"))]
+            udp: None,
             protection: Protection::Off,
             parity: None,
             last_repair_open: None,
@@ -548,6 +552,10 @@ impl Transport {
     }
 
     pub async fn set_protection(&mut self, mode: Protection, rate_bps: u32) -> Protection {
+        #[cfg(all(feature = "qa", target_os = "macos"))]
+        if self.udp.is_some() {
+            return Protection::Off;
+        }
         if mode != Protection::Off
             && self.parity.is_none()
             && self
@@ -615,6 +623,36 @@ impl Transport {
         self.send(msg).await
     }
 
+    pub fn send_frame(
+        &mut self,
+        frame: Frame,
+        pacer: Pacer,
+        bps: u32,
+    ) -> Result<JoinHandle<Result<SentFrame, String>>, String> {
+        #[cfg(all(feature = "qa", target_os = "macos"))]
+        if let Some(sender) = self.udp.as_mut() {
+            let bytes = frame.annex_b.len() as u64;
+            let encoded = frame.encoded_at;
+            let send = sender.frame(frame)?;
+            return Ok(tokio::spawn(async move {
+                let start = Instant::now();
+                let packets = send.await?;
+                Ok(SentFrame {
+                    packets,
+                    pacer,
+                    completed: Some(CompletedFrame {
+                        bytes,
+                        work: start.elapsed(),
+                        pacer_wait: Duration::ZERO,
+                        // The QA counters keep their historical RTP field names.
+                        encoded_to_last_rtp: encoded.map(|t| t.elapsed()),
+                    }),
+                })
+            }));
+        }
+        Ok(tokio::spawn(self.frame(frame, pacer, bps)?))
+    }
+
     pub fn frame(
         &mut self,
         frame: Frame,
@@ -639,6 +677,10 @@ impl Transport {
         let packets = packetizer
             .packetize(&frame.annex_b.into(), 0)
             .map_err(|e| e.to_string())?;
+        #[cfg(all(feature = "qa", target_os = "macos"))]
+        if let Some(first) = packets.first() {
+            crate::rtc::udp::encoded(first.header.timestamp, encoded);
+        }
         let track = self.track.clone();
         let mode = self.protection;
         let parity = self.parity.clone();

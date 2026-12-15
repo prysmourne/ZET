@@ -415,6 +415,13 @@ impl Session {
         let peer = Arc::new(peer);
         let mut input = tokio::task::JoinSet::new();
         input.spawn(self.clone().forward(peer.clone(), events));
+        #[cfg(all(feature = "qa", target_os = "macos"))]
+        if identity.is_none()
+            && address.ip().is_loopback()
+            && let Some(reader) = crate::rtc::udp::take_reader()
+        {
+            input.spawn(peer.clone().read_udp(reader, video.codec));
+        }
         let mut answer_error = tokio::select! {
             _=stopped(&mut stop)=>None,
             result=direct::send_answer(address,&key,request,&answer)=>result.err(),

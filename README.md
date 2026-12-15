@@ -49,6 +49,21 @@ The Windows ZIP uses the GNU Rust target and MinGW-w64. To package that target, 
 
 </details>
 
+<details>
+<summary>Compare experimental Z1 video on macOS</summary>
+
+On the `codex/zet-udp` branch, the QA app can send synthetic H.264 or HEVC video through a pair of connected loopback UDP sockets. Z1 authenticates the frame number, part index, timestamp and total size with AES-GCM under a fresh in-process key. The regular approval, audio and input paths stay in place.
+
+```sh
+cargo build --locked --release --features qa
+python3 tools/check-stream-macos.py --binary target/release/zet --output target/rtc --synthetic-motion 1920x1080 --resolution host --viewport 1920x1080 --fps 60 --bitrate 8 --codec h265
+python3 tools/check-stream-macos.py --binary target/release/zet --output target/z1 --synthetic-motion 1920x1080 --resolution host --viewport 1920x1080 --fps 60 --bitrate 8 --codec h265 --udp-video
+```
+
+Compare `delivery.encodedToAssembledMs` in each `result.json` after the built-in four-second warmup. These same-clock percentiles cover completed frames from encoder output to decoder submission. Check unmatched timestamps and displayed frame counts alongside latency. The Z1 path bypasses the WebRTC media bridge and pacing on loopback. It has no Internet congestion control, retransmission or external key negotiation. Production builds exclude the experiment.
+
+</details>
+
 ## License
 
 Zet is licensed under the [MIT License](LICENSE). Bundled components retain their own licenses. [Third-party notices](packaging/licenses/SOURCES.md) · [Inter font license](assets/fonts/OFL.txt)

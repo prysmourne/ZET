@@ -16,7 +16,7 @@ type Integrity = Hmac<Sha1>;
 // A keyframe burst overflows the 64 KB default buffers on Windows.
 const SOCKET_BUFFER: usize = 4 << 20;
 
-fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+pub(crate) fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::DGRAM,

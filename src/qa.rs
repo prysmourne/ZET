@@ -83,6 +83,16 @@ async fn exercise(dir: &Path) -> Result<Value, String> {
         .transpose()
         .map_err(|e| format!("Invalid QA source size: {e}"))?;
     let synthetic = motion_size.is_some() || env::var_os("NUVION_QA_PIXELS").is_some();
+    let udp = env::var_os("ZET_QA_UDP_VIDEO").is_some();
+    let trial = synthetic
+        && env::var_os("NUVION_QA_LINK").is_none()
+        && env::var_os("NUVION_QA_EXTERNAL_PLAY").is_none();
+    if udp && (!trial || bitrate_mbps.is_none()) {
+        return Err("Z1 requires single-process synthetic loopback at a fixed bitrate.".into());
+    }
+    if trial {
+        crate::rtc::udp::setup(udp).await?;
+    }
     let source = if let Some(size) = motion_size {
         size.validate()?;
         capture::Source::synthetic_size(size.width, size.height)
@@ -402,5 +412,9 @@ async fn exercise(dir: &Path) -> Result<Value, String> {
     } else {
         "screen-captured-window"
     };
-    Ok(json!({"source":fixture, "host":stats.as_ref(), "client":client}))
+    let mut result = json!({"source":fixture, "host":stats.as_ref(), "client":client});
+    if trial {
+        result["delivery"] = crate::rtc::udp::report()?;
+    }
+    Ok(result)
 }

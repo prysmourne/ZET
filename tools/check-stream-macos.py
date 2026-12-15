@@ -14,6 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 group = parser.add_mutually_exclusive_group()
+group.add_argument("--udp-video", action="store_true", help="experiment with Z1 encrypted UDP video on synthetic loopback only")
 group.add_argument("--profile", choices=("recovery","congested","limited","repair","transition"), help="shape the loopback UDP media path")
 group.add_argument("--client-042", type=Path, help="also usable with the archived 0.4.2 QA client binary")
 group.add_argument("--two-streams", action="store_true", help="pair two local synthetic hosts, record both streams, then disconnect them independently")
@@ -36,6 +37,8 @@ parser.add_argument("--metalfx", action="store_true", help="enable MetalFX Spati
 parser.add_argument("--audio", action="store_true", help="send a synthetic stereo Opus tone to an isolated test output")
 parser.add_argument("--no-video-repair", action="store_true", help="run the same link with video repair feedback disabled")
 args = parser.parse_args()
+if args.udp_video and (not (args.synthetic_motion or args.synthetic) or args.bitrate.lower() == "auto"):
+    parser.error("--udp-video requires synthetic footage and a fixed bitrate")
 if not 30 <= args.fps <= 240:
     parser.error("--fps expects a frame rate from 30 to 240")
 try:
@@ -89,6 +92,10 @@ with tempfile.TemporaryDirectory(prefix="nuvion-scene-") as tmp, ExitStack() as 
     env["ZET_QA_CODEC"] = args.codec
     if viewport:
         env.update(ZET_QA_VIEW_WIDTH=str(viewport["width"]), ZET_QA_VIEW_HEIGHT=str(viewport["height"]))
+    if args.udp_video:
+        env["ZET_QA_UDP_VIDEO"] = "1"
+    else:
+        env.pop("ZET_QA_UDP_VIDEO", None)
     if args.frame_generation:
         env["ZET_QA_FRAME_GENERATION"] = "1"
     if args.metalfx:
@@ -151,6 +158,8 @@ with tempfile.TemporaryDirectory(prefix="nuvion-scene-") as tmp, ExitStack() as 
     if "error" in result:
         (args.output / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
         raise SystemExit(result["error"])
+    if args.udp_video and result.get("delivery", {}).get("path") != "Z1":
+        raise SystemExit("This QA binary did not exercise Z1 UDP video")
     if link:
         if args.profile == "recovery" and result["link"]["injectedDrops"] != 5:
             raise SystemExit("Recovery profile did not reach all five drops")

@@ -364,6 +364,10 @@ async fn serve(
             .await?,
         );
         let rtc = rtc.as_mut().unwrap();
+        #[cfg(all(feature = "qa", target_os = "macos"))]
+        if pairing.is_none() && options.bind.ip().is_loopback() {
+            rtc.udp = crate::rtc::udp::take_sender();
+        }
         let offer = rtc.offer(id).await?;
         let identity = if let Some((identity, previews)) = pairing {
             let dir = crate::address_book::directory()?;
@@ -770,11 +774,11 @@ async fn stream(
                     frame.annex_b.len(),
                     counters.can_finish_early(now),
                 );
-                sending = Some(Sending(tokio::spawn(rtc.frame(
+                sending = Some(Sending(rtc.send_frame(
                     frame,
                     pacer,
                     counters.rates.video,
-                )?)));
+                )?));
             }
             Update::Sent(sent) => {
                 sending = None;
