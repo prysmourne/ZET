@@ -20,6 +20,8 @@ mod platform;
 #[cfg(any(windows, target_os = "linux"))]
 #[path = "capture/runtime.rs"]
 pub(crate) mod runtime;
+#[cfg(any(test, all(windows, feature = "qa")))]
+mod slices;
 
 #[cfg(any(windows, target_os = "linux"))]
 pub use gst::Stream;
@@ -158,6 +160,9 @@ impl Config {
 
 pub struct Frame {
     pub annex_b: Vec<u8>,
+    /// False only for a complete group of NAL units preceding the last slice.
+    /// All groups of an access unit share the exact same capture timestamp.
+    pub end_of_picture: bool,
     pub captured_at: Instant,
     /// Encoder output for this access unit, when its timestamp can be matched.
     pub encoded_at: Option<Instant>,

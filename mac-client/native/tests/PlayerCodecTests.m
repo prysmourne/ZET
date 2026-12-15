@@ -92,6 +92,7 @@ static void runCodec(bool hevc) {
     NuvPlayerTimedStats timing;
     nuv_player_timed_stats(player, &timing);
     CHECK(timing.drawable_wait_count == 0 && timing.drawable_wait_us == 0);
+    CHECK(timing.ready_to_commit_us == 0 && timing.commit_to_present_us == 0);
     NSWindow *window = nil;
     for (NSWindow *w in NSApp.windows) if ([w.title isEqualToString:name]) window = w;
     CHECK(window);
@@ -112,6 +113,10 @@ static void runCodec(bool hevc) {
     CHECK(stats.width == 640 && stats.height == 360 && stats.render_gpu_us > 0);
     nuv_player_timed_stats(player, &timing);
     CHECK(timing.drawable_wait_count >= timing.video.render_gpu_frames && timing.drawable_wait_us > 0);
+    CHECK(timing.commit_to_present_us > 0 && timing.ready_to_commit_us > 0);
+    CHECK(timing.gpu_end_to_present_count <= timing.video.presented);
+    CHECK(timing.ready_to_commit_us + timing.commit_to_present_us <=
+          timing.video.present_us + timing.video.presented * 2);
     nuv_player_set_metalfx(player, true);
     nuv_player_set_vsync(player, false);
     bool fx = nuv_player_supports_metalfx();

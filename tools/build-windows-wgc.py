@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import zipfile
 
 
 SOURCE = "gst-plugins-bad-1.26.11"
@@ -22,6 +23,45 @@ def verify(path, expected):
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
             raise SystemExit(f"Expected the official GStreamer 1.26.11 x64 file at {path}")
+
+
+def build_nvenc(args, cc, link, output):
+    """Keep the optional test plugin and SDK files outside the production runtime."""
+    root = Path(__file__).resolve().parents[1]
+    tests = root / "packaging/tests"
+    prefix = "Zet-NVENC-Bench/"
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        staging = Path(temp)
+        with tarfile.open(args.source_archive) as tar:
+            with tar.extractfile(f"{SOURCE}/sys/nvcodec/nvEncodeAPI.h") as header:
+                (staging / "nvEncodeAPI.h").write_bytes(header.read())
+        common = ["gstreamer-1.0.lib", "gobject-2.0.lib", "glib-2.0.lib", "kernel32.lib"]
+        for stem in ("windows-nvenc", "windows-nvenc-bench"):
+            shutil.copyfile(tests / f"{stem}.cpp", staging / f"{stem}.cpp")
+            subprocess.run([*cc, "/I.", f"/Fo{stem}.obj", f"{stem}.cpp"], cwd=staging, check=True)
+        subprocess.run([*link, "/dll", "/out:gstzetnvenc.dll", "windows-nvenc.obj", *common,
+                        "gstvideo-1.0.lib", "gstd3d11-1.0.lib"], cwd=staging, check=True)
+        subprocess.run([*link, "/subsystem:console", "/out:ZetNvencBench.exe", "windows-nvenc-bench.obj",
+                        *common, "gstapp-1.0.lib", "gstvideo-1.0.lib"], cwd=staging, check=True)
+        archive = staging / output.name
+        with zipfile.ZipFile(args.nvenc_bench) as release, zipfile.ZipFile(
+                archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as result:
+            for name in release.namelist():
+                if name.startswith(("Zet/gstreamer/", "Zet/licenses/")) and not name.endswith("/"):
+                    result.writestr(prefix + name.removeprefix("Zet/"), release.read(name))
+            result.write(staging / "gstzetnvenc.dll", prefix + "gstreamer/lib/gstreamer-1.0/gstzetnvenc.dll")
+            result.write(staging / "ZetNvencBench.exe", prefix + "gstreamer/bin/ZetNvencBench.exe")
+            cmd = (tests / "Run-nvenc-bench.cmd").read_text().replace("\n", "\r\n")
+            result.writestr(prefix + "Run-nvenc-bench.cmd", cmd)
+            for name in ("windows-nvenc.cpp", "windows-nvenc-bench.cpp", "Run-nvenc-bench.cmd"):
+                result.write(tests / name, prefix + "sources/packaging/tests/" + name)
+            result.write(__file__, prefix + "sources/tools/build-windows-wgc.py")
+            result.write(staging / "nvEncodeAPI.h", prefix + "sources/nvEncodeAPI.h")
+        with zipfile.ZipFile(archive) as check:
+            if check.testzip() or prefix + "gstreamer/lib/gstreamer-1.0/gstnvcodec.dll" not in check.namelist():
+                raise RuntimeError("Missing or damaged Windows NVENC benchmark runtime")
+        archive.replace(output)
+    print(output)
 
 
 def build(args):
@@ -53,6 +93,8 @@ def build(args):
     link_libs = [str(archive), *(name + ".lib" for name in GSTREAMER_LIBS + WINDOWS_LIBS)]
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
+    if args.nvenc_bench:
+        return build_nvenc(args, cc, link, output)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         staging = Path(temp)
         with tarfile.open(args.source_archive) as tar:
@@ -119,9 +161,16 @@ if __name__ == "__main__":
     parser.add_argument("--xwin-root", type=Path, help="cross-build from a splatted x64 CRT and Windows SDK 26100+")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--display-bench", action="store_true", help="build an isolated experimental display benchmark")
+    parser.add_argument("--nvenc-bench", type=Path, metavar="WINDOWS_ZIP",
+                        help="build the optional slice plugin and benchmark with a packaged Windows runtime")
     parser.add_argument("--test-source", type=Path, help="also compile the Windows capture regression executable")
     args = parser.parse_args()
     release = Path("target/windows-wgc/gstd3d11.dll")
+    if args.nvenc_bench:
+        args.output = args.output or Path("target/packages/zet-windows-nvenc-bench.zip")
+        if (args.display_bench or args.test_source or args.output.suffix.lower() != ".zip"
+                or args.output.resolve() == args.nvenc_bench.resolve()):
+            parser.error("Use --nvenc-bench with its own destination ZIP")
     args.output = args.output or (Path("target/windows-display-bench/gstd3d11.dll") if args.display_bench else release)
     if args.display_bench and args.output.resolve() == release.resolve():
         parser.error("The benchmark must have its own output directory")

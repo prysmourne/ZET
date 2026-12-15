@@ -28,6 +28,8 @@ typedef struct {
 typedef struct {
     NuvPlayerStats video;
     uint64_t drawable_wait_us, drawable_wait_count;
+    uint64_t ready_to_commit_us, commit_to_present_us;
+    uint64_t gpu_end_to_present_us, gpu_end_to_present_count;
 } NuvPlayerTimedStats;
 
 enum { NuvGenOff, NuvGenActive, NuvGenWaiting, NuvGenBypass, NuvGenUnavailable };

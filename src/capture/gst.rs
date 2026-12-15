@@ -1,3 +1,5 @@
+#[cfg(all(windows, feature = "qa"))]
+use super::slices::Slices;
 use super::{
     Config, Frame, Source, Stats,
     runtime::{Api, Obj, Object},
@@ -266,7 +268,16 @@ fn produce(
     let _device = source.device_gate().map(DeviceGate::stream).transpose()?;
     let api = Api::get()?;
     let mut failures = Vec::new();
-    for &encoder in encoders(config.codec) {
+    let standard = encoders(config.codec).iter().copied();
+    #[cfg(all(windows, feature = "qa"))]
+    let standard = Some("zetnvenc")
+        .filter(|_| {
+            std::env::var("ZET_QA_NVENC_SLICES").as_deref() == Ok("1")
+                && source.kind() == super::SourceKind::Display
+        })
+        .into_iter()
+        .chain(standard);
+    for encoder in standard {
         if state.stop.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -428,7 +439,7 @@ fn bitrate_value(encoder: &str, bps: u32) -> u32 {
         | "mfh265enc" => 1024,
         "vah264enc" | "x264enc" | "vah265enc" | "x265enc" | "qsvh264enc" | "qsvh265enc"
         | "amfh264enc" | "amfh265enc" => 1000,
-        "openh264enc" => 1,
+        "openh264enc" | "zetnvenc" => 1,
         _ => unreachable!(),
     };
     (bps / unit).max(1)
@@ -456,6 +467,12 @@ fn pipeline(source: &str, _device: bool, config: Config, encoder: &str) -> Strin
     let kb = bitrate_value(encoder, config.bitrate_bps);
     let gop = gop(encoder, config.fps);
     let enc = match encoder {
+        #[cfg(all(windows, feature = "qa"))]
+        "zetnvenc" => format!(
+            "zetnvenc name=enc hevc={} fps={} bitrate={kb}",
+            config.codec == VideoCodec::H265,
+            config.fps,
+        ),
         // NVENC defaults to zero B-frames. Older GPUs that cannot generate
         // them do not expose a bframes property at all. NVENC keeps its VBV
         // default: a new vbv-buffer-size restarts the session, a bitrate does not.
@@ -532,6 +549,14 @@ fn pipeline(source: &str, _device: bool, config: Config, encoder: &str) -> Strin
             config.fps
         )
     };
+    // The QA plugin emits byte-stream NAL groups. A parser with alignment=au
+    // would undo subframe readback by waiting for the end of the picture.
+    #[cfg(all(windows, feature = "qa"))]
+    if encoder == "zetnvenc" {
+        return format!(
+            "{source} ! queue name=captured max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! {conversion} ! {enc} ! appsink name=out sync=false max-buffers=4 wait-on-eos=false"
+        );
+    }
     // Drop only raw frames before encoding. Dropping a compressed delta
     // picture here would poison the decoder's reference chain.
     let (codec, profile) = match config.codec {
@@ -802,6 +827,8 @@ struct Pipeline {
     #[allow(dead_code)] // owns any restricted PipeWire connection until after GST_STATE_NULL
     input: Input,
     fps: u16,
+    #[cfg(all(windows, feature = "qa"))]
+    slices: Option<Slices>,
     #[cfg(windows)]
     dxgi_refresh: Option<Object>,
     #[cfg(target_os = "linux")]
@@ -826,7 +853,13 @@ impl Pipeline {
         let bus = Object::new(api, unsafe { (api.gst_element_get_bus)(pipeline.raw()) })
             .ok_or("Could not open the GStreamer bus.")?;
         let encoder_pad = enc.pad()?;
-        let timing = timing::install(&source, &pipeline.named(c"captured")?, &enc, &encoder_pad)?;
+        let timing = timing::install(
+            &source,
+            &pipeline.named(c"captured")?,
+            &enc,
+            &encoder_pad,
+            encoder == "zetnvenc",
+        )?;
         let p = Self {
             pipeline,
             out,
@@ -836,6 +869,8 @@ impl Pipeline {
             timing,
             input,
             fps: config.fps,
+            #[cfg(all(windows, feature = "qa"))]
+            slices: (encoder == "zetnvenc").then(Slices::default),
             #[cfg(windows)]
             dxgi_refresh: None,
             #[cfg(target_os = "linux")]
@@ -912,7 +947,7 @@ impl Pipeline {
                 if p.size != size {
                     return Err("The stream resolution changed. Restart sharing.".into());
                 }
-                {
+                if p.frame.end_of_picture {
                     let mut s = state.stats.lock().unwrap();
                     s.encoded_frames += 1;
                     if let Some(elapsed) = p.delay {
@@ -957,7 +992,7 @@ impl Pipeline {
         result.map(Some)
     }
 
-    unsafe fn read_sample(&self, sample: Obj) -> Result<Picture, String> {
+    unsafe fn read_sample(&mut self, sample: Obj) -> Result<Picture, String> {
         let api = self.pipeline.api;
         unsafe {
             let buffer = (api.gst_sample_get_buffer)(sample);
@@ -994,20 +1029,35 @@ impl Pipeline {
             };
             let running = (api.gst_element_get_current_running_time)(self.pipeline.raw());
             let now = Instant::now();
-            let encoded_at = self
-                .timing
-                .lock()
-                .unwrap()
-                .pulled((pts != u64::MAX).then_some(pts), now);
             let delay = (running != u64::MAX && pts != u64::MAX)
                 .then(|| running.checked_sub(pts))
                 .flatten()
                 .map(Duration::from_nanos)
                 .filter(|t| now.checked_sub(*t).is_some());
+            let captured_at = delay.map_or(now, |d| now - d);
+            #[cfg(all(windows, feature = "qa"))]
+            let (captured_at, end_of_picture) = match &mut self.slices {
+                Some(parts) => {
+                    let end = (*buffer).ends_picture();
+                    (parts.accept(pts, captured_at, size, end)?, end)
+                }
+                None => (captured_at, true),
+            };
+            #[cfg(not(all(windows, feature = "qa")))]
+            let end_of_picture = true;
+            let encoded_at = if end_of_picture {
+                self.timing
+                    .lock()
+                    .unwrap()
+                    .pulled((pts != u64::MAX).then_some(pts), now)
+            } else {
+                None
+            };
             Ok(Picture {
                 frame: Frame {
                     annex_b,
-                    captured_at: delay.map_or(now, |d| now - d),
+                    end_of_picture,
+                    captured_at,
                     encoded_at,
                 },
                 size: (w as u32, h as u32),

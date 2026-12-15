@@ -39,6 +39,13 @@ pub(crate) struct Buffer {
     pool: Obj,
     pub pts: u64,
 }
+#[cfg(all(windows, feature = "qa"))]
+impl Buffer {
+    pub fn ends_picture(&self) -> bool {
+        // GST_VIDEO_BUFFER_FLAG_MARKER = GST_MINI_OBJECT_FLAG_LAST << 5.
+        self.mini.flags & (1 << 9) != 0
+    }
+}
 #[repr(C)]
 pub(crate) struct Message {
     mini: MiniObject,

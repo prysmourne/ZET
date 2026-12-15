@@ -127,6 +127,9 @@ pub(crate) fn display_rows(s: &Value, host: bool) -> Vec<(&'static str, String)>
         if s["renderGpuMs"].is_number() {
             rows.push(("GPU render", number("renderGpuMs", "ms")));
         }
+        if s["gpuEndToPresentMs"].is_number() {
+            rows.push(("GPU end to display", number("gpuEndToPresentMs", "ms")));
+        }
         if s["submitToPresentMs"].is_number() {
             rows.push(("Submit to present", number("submitToPresentMs", "ms")));
         }

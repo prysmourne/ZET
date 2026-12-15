@@ -6157,6 +6157,7 @@ dependencies = [
  "if-addrs",
  "igd-next",
  "image",
+ "libc",
  "libloading",
  "memchr",
  "openh264",

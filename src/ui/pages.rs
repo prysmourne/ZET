@@ -625,7 +625,8 @@ impl Settings {
                 false,
             );
             ui.checkbox(&mut self.show_debug_info, "Show debug info");
-            ui.checkbox(&mut self.vsync, "V-Sync");
+            ui.checkbox(&mut self.vsync, "V-Sync")
+                .on_hover_text("Turn off to reduce display latency. You may see screen tearing.");
         });
     }
     fn host_form(&mut self, ui: &mut Ui, hosting: bool) {

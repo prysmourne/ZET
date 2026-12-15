@@ -175,6 +175,7 @@ async fn exercise(dir: &Path) -> Result<Value, String> {
         )?)
     };
     if let Some(client) = session.as_ref() {
+        client.set_vsync(env::var_os("ZET_QA_NO_VSYNC").is_none());
         client.set_video_effects(metalfx, frame_generation);
     }
     let (ip, id) = poll(|| Ok(active(&host)?.requests.first().map(|r| (r.ip, r.id)))).await?;

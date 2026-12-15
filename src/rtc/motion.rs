@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-pub(crate) const CHANNEL: &str = "nuvion-motion-v2";
+pub(crate) const CHANNEL: &str = "zet-motion-v3";
+pub(super) const LEGACY_CHANNEL: &str = "nuvion-motion-v2";
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(tag = "mode", rename_all = "lowercase")]
@@ -45,7 +46,7 @@ pub(super) struct Sender {
     last: Option<Snapshot>,
     restorable: Option<Position>,
     reset: bool,
-    pub(super) deferred: bool,
+    pub(super) confirm_at: Option<std::time::Instant>,
 }
 
 impl Sender {
@@ -88,7 +89,7 @@ impl Sender {
     }
 
     pub(super) fn end(&mut self, event: Option<&Value>) -> Value {
-        self.deferred = false;
+        self.confirm_at = None;
         let kind = event.and_then(|value| value["type"].as_str());
         if self.reset && matches!(kind, Some("button" | "wheel")) {
             self.last = self
@@ -275,6 +276,25 @@ mod tests {
             ),
             _ => panic!("unexpected packet"),
         }
+    }
+
+    #[test]
+    fn idle_confirmation_restores_a_lost_last_sample_exactly_once() {
+        let (mut tx, mut rx, mut mouse) =
+            (Sender::default(), Receiver::default(), Mouse::default());
+        let id = Uuid::new_v4();
+        rx.grant(Some(id));
+        deliver(&mut rx, &mut mouse, &tx.begin(id));
+        let first = tx.update(Position::Relative { dx: 4, dy: -9 }).unwrap();
+        deliver(&mut rx, &mut mouse, &first);
+        let late = tx.update(Position::Relative { dx: -2, dy: 3 }).unwrap();
+        tx.confirm_at = Some(std::time::Instant::now());
+        deliver(&mut rx, &mut mouse, &tx.snapshot());
+        assert_eq!((mouse.dx, mouse.dy), (2, -6));
+        deliver(&mut rx, &mut mouse, &late);
+        deliver(&mut rx, &mut mouse, &tx.end(None));
+        assert!(tx.confirm_at.is_none());
+        assert_eq!((mouse.dx, mouse.dy), (2, -6));
     }
 
     #[test]

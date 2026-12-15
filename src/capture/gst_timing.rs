@@ -149,6 +149,8 @@ struct Probe {
     api: &'static Api,
     measurements: Shared,
     stage: Stage,
+    #[cfg(all(windows, feature = "qa"))]
+    wait_for_marker: bool,
 }
 
 unsafe extern "C" fn observe(pad: Obj, info: Obj, data: Obj) -> i32 {
@@ -182,6 +184,11 @@ unsafe extern "C" fn observe(pad: Obj, info: Obj, data: Obj) -> i32 {
     let now = Instant::now();
     let buffer = unsafe { (api.gst_pad_probe_info_get_buffer)(info) };
     if buffer.is_null() {
+        return 1;
+    }
+    // Measure encoder output once per complete picture, not once per slice.
+    #[cfg(all(windows, feature = "qa"))]
+    if probe.wait_for_marker && !unsafe { (*buffer).ends_picture() } {
         return 1;
     }
     let pts = unsafe { (*buffer).pts };
@@ -220,6 +227,7 @@ pub(super) fn install(
     queue: &Object,
     encoder: &Object,
     encoder_out: &Object,
+    _subframes: bool,
 ) -> Result<Shared, String> {
     unsafe extern "C" fn release(data: Obj) {
         drop(unsafe { Box::from_raw(data.cast::<Probe>()) });
@@ -250,6 +258,8 @@ pub(super) fn install(
             api: pad.api,
             measurements: shared.clone(),
             stage,
+            #[cfg(all(windows, feature = "qa"))]
+            wait_for_marker: _subframes && matches!(stage, Stage::EncoderOut),
         }))
         .cast();
         if unsafe {

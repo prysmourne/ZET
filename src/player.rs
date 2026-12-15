@@ -73,6 +73,18 @@ pub struct PlayerStats {
     #[cfg(target_os = "macos")]
     #[serde(default)]
     pub drawable_wait_count: u64,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub ready_to_commit_us: u64,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub commit_to_present_us: u64,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub gpu_end_to_present_us: u64,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub gpu_end_to_present_count: u64,
 }
 
 pub enum Event {

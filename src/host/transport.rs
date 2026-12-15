@@ -1,7 +1,9 @@
 //! Media and the reliable control channel share one authenticated BUNDLE transport.
 use super::{
     bitrate::RepairFeedback,
-    media::{RepairSender, ScreenTrack, SoundSender, SoundStats, TransportFeedback},
+    media::{
+        FeedbackSample, RepairSender, ScreenTrack, SoundSender, SoundStats, TransportFeedback,
+    },
 };
 use crate::direct_sdp::{ClientVideo, Invitation};
 use crate::input::InputEvent;
@@ -30,9 +32,7 @@ use uuid::Uuid;
 use webrtc::{
     api::{
         APIBuilder,
-        interceptor_registry::{
-            configure_nack, configure_rtcp_reports, configure_twcc_sender_only,
-        },
+        interceptor_registry::{configure_nack, configure_rtcp_reports},
         media_engine::MediaEngine,
         setting_engine::SettingEngine,
     },
@@ -53,13 +53,16 @@ use webrtc::{
         receiver_report::ReceiverReport,
     },
     rtp::{
+        extension::HeaderExtension,
         packetizer::{Packetizer, new_packetizer},
         sequence::new_random_sequencer,
     },
     rtp_transceiver::{
-        RTCRtpTransceiverInit, rtp_transceiver_direction::RTCRtpTransceiverDirection,
+        RTCRtpTransceiverInit,
+        rtp_codec::{RTCRtpHeaderExtensionCapability, RTPCodecType},
+        rtp_transceiver_direction::RTCRtpTransceiverDirection,
     },
-    track::track_local::{TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP},
+    track::track_local::track_local_static_rtp::TrackLocalStaticRTP,
 };
 
 #[derive(Deserialize)]
@@ -94,7 +97,10 @@ pub(super) enum Message {
         sample: Option<motion::Snapshot>,
         event: Option<InputEvent>,
     },
-    RequestKeyframe,
+    RequestKeyframe {
+        #[serde(rename = "videoRepair")]
+        video_repair: Option<RepairFeedback>,
+    },
     Bye,
 }
 
@@ -144,6 +150,7 @@ impl Drop for TimerResolution {
 pub(super) struct Pacer {
     next: Instant,
     credit: Duration,
+    burst: Option<(u64, Instant)>,
 }
 
 impl Pacer {
@@ -151,28 +158,47 @@ impl Pacer {
         Self {
             next: now,
             credit: Duration::from_micros((1_000_000 / u64::from(fps)).min(10_000)),
+            burst: None,
         }
     }
 
     // Let an ordinary picture finish a little earlier on a proven clear link.
     // Never forgive previous wire debt or accelerate a large keyframe. At most
     // eight more MTUs (5 ms of wire time) can move into the current burst.
-    pub fn prepare(&mut self, now: Instant, fps: u16, bps: u32, bytes: usize, clear: bool) {
+    pub fn prepare(
+        &mut self,
+        now: Instant,
+        fps: u16,
+        bps: u32,
+        bytes: usize,
+        clear: bool,
+        burst_bps: u32,
+    ) {
         let period = 1_000_000 / u64::from(fps);
         let mut micros = period.min(10_000);
+        self.burst = None;
         if clear && self.next <= now && period > micros {
             let wire = u64::from(bps) * 5 / 4;
             let extra = (8 * video_repair::RTP_MTU as u64 * 8_000_000 / wire).min(5_000);
             let limit = period.min(micros + extra);
             if bytes as u64 <= wire * limit / 8_000_000 {
                 micros = limit;
+            } else if u64::from(burst_bps) > wire && bytes as u64 <= wire * period / 8_000_000 {
+                // Only ordinary frames can borrow against the rest of their own
+                // period. Never accelerate the next frame until all debt is paid.
+                self.burst = Some((u64::from(burst_bps).min(wire * 3), now));
             }
         }
         self.credit = Duration::from_micros(micros);
     }
 
-    fn deadline(self) -> Instant {
+    fn normal_deadline(self) -> Instant {
         self.next.checked_sub(self.credit).unwrap_or(self.next)
+    }
+
+    fn deadline(self) -> Instant {
+        let due = self.normal_deadline();
+        self.burst.map_or(due, |(_, next)| due.min(next))
     }
 
     fn allowance(self, now: Instant, bps: u32) -> usize {
@@ -181,17 +207,25 @@ impl Pacer {
             .saturating_sub(self.next.saturating_duration_since(now));
         // Group writes into at least 2 ms to avoid a timer wakeup per packet.
         let micros = headroom.as_micros().max(2_000) as u64;
-        ((u64::from(bps) * 5 / 4 * micros / 8_000_000) as usize)
+        let rate = match self.burst {
+            Some((rate, _)) if now < self.normal_deadline() => rate,
+            _ => u64::from(bps) * 5 / 4,
+        };
+        ((rate * micros / 8_000_000) as usize)
             .clamp(video_repair::RTP_MTU, 16 * video_repair::RTP_MTU)
     }
 
     fn charge(&mut self, start: Instant, bps: u32, bytes: usize) {
+        if let Some((rate, next)) = &mut self.burst {
+            *next = start + Duration::from_nanos(bytes as u64 * 8_000_000_000 / *rate);
+        }
         let nanos = bytes as u64 * 8_000_000_000 / (u64::from(bps) * 5 / 4);
         self.next = self.next.max(start) + Duration::from_nanos(nanos);
     }
 }
 
 pub(super) struct SentFrame {
+    pub end_of_picture: bool,
     pub packets: u64,
     pub completed: Option<CompletedFrame>,
     pub pacer: Pacer,
@@ -262,8 +296,22 @@ impl Transport {
             .transpose()
             .map_err(|e| e.to_string())?;
         let registry = configure_rtcp_reports(configure_nack(Registry::new(), &mut media));
-        let registry =
-            configure_twcc_sender_only(registry, &mut media).map_err(|e| e.to_string())?;
+        // Keep the same TWCC negotiation, assigning the sequence at the track
+        // write so the feedback reader can look up the matching send time.
+        for kind in [RTPCodecType::Video, RTPCodecType::Audio] {
+            media
+                .register_header_extension(
+                    RTCRtpHeaderExtensionCapability {
+                        uri: HeaderExtension::TransportCc(Default::default())
+                            .uri()
+                            .into_owned(),
+                    },
+                    kind,
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        codecs::register_tail(&mut media).map_err(|e| e.to_string())?;
         let mut settings = SettingEngine::default();
         settings.set_include_loopback_candidate(true);
         if let Some(ip) = bind_ip.filter(|ip| !ip.is_unspecified()) {
@@ -338,6 +386,7 @@ impl Transport {
                     motion::CHANNEL,
                     Some(RTCDataChannelInit {
                         ordered: Some(false),
+                        max_retransmits: Some(0),
                         ..Default::default()
                     }),
                 )
@@ -547,9 +596,10 @@ impl Transport {
             .map_or((0, 0, 0), |r| r.lock().unwrap().totals())
     }
 
-    pub async fn set_protection(&mut self, mode: Protection, rate_bps: u32) -> Protection {
-        if mode != Protection::Off
-            && self.parity.is_none()
+    // Prepare only after the viewer has advertised support. Opening SCTP
+    // must not delay the first protected picture after a loss report.
+    pub async fn prepare_repair(&mut self) {
+        if self.parity.is_none()
             && self
                 .last_repair_open
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
@@ -570,6 +620,9 @@ impl Transport {
                 self.parity = Some(Arc::new(Mutex::new(RepairSender::new(channel))));
             }
         }
+    }
+
+    pub fn set_protection(&mut self, mode: Protection, rate_bps: u32) -> Protection {
         self.protection = if let Some(writer) = &self.parity {
             let mut writer = writer.lock().unwrap();
             writer.set_rate(rate_bps, mode);
@@ -636,10 +689,18 @@ impl Transport {
         let codec = *codec;
         packetizer.skip_samples(tick.wrapping_sub(self.clock));
         self.clock = tick;
-        let packets = packetizer
+        let mut packets = packetizer
             .packetize(&frame.annex_b.into(), 0)
             .map_err(|e| e.to_string())?;
+        // The packetizer treats its entire input as one access unit. NVENC
+        // can deliver a prefix while the GPU is still encoding later slices.
+        if !frame.end_of_picture
+            && let Some(last) = packets.last_mut()
+        {
+            last.header.marker = false;
+        }
         let track = self.track.clone();
+        let feedback = self.feedback.clone();
         let mode = self.protection;
         let parity = self.parity.clone();
         Ok(async move {
@@ -665,7 +726,22 @@ impl Transport {
                 while pos < packets.len() && wire_bytes < allowance {
                     let packet = &packets[pos];
                     // A paused or unbound webrtc-rs track can return Ok(0).
-                    let written = track.write_rtp(packet).await.map_err(|e| e.to_string())?;
+                    let stamp = feedback.stamp(packet.payload.len());
+                    let written = if pos + 2 == packets.len()
+                        && frame.end_of_picture
+                        && wire_bytes + packet.payload.len() + 64 < allowance
+                    {
+                        let tail = HeaderExtension::Custom {
+                            uri: codecs::TAIL_URI.into(),
+                            extension: Box::new(codecs::Tail),
+                        };
+                        track
+                            .write_rtp_with_extensions(packet, &[stamp, tail])
+                            .await
+                    } else {
+                        track.write_rtp_with_extensions(packet, &[stamp]).await
+                    }
+                    .map_err(|e| e.to_string())?;
                     written_packets += usize::from(written != 0);
                     // Finish at the last primary RTP write, before optional parity work.
                     if written_packets == packets.len() {
@@ -689,6 +765,7 @@ impl Transport {
                 pacer.charge(start, bps, wire_bytes);
             }
             Ok(SentFrame {
+                end_of_picture: frame.end_of_picture,
                 packets: written_packets as u64,
                 completed: (written_packets != 0 && written_packets == packets.len()).then_some(
                     CompletedFrame {
@@ -706,8 +783,7 @@ impl Transport {
     pub async fn keyframe_requested(&self) {
         self.keyframe.notified().await;
     }
-    /// Transport-wide (received, lost) packet counts since the last call.
-    pub fn take_feedback(&self) -> (u32, u32) {
+    pub fn take_feedback(&self) -> FeedbackSample {
         self.feedback.take()
     }
     pub fn take_loss(&self) -> Option<f64> {
@@ -781,6 +857,7 @@ mod tests {
     fn frame_at(annex_b: Vec<u8>, at: Instant) -> Frame {
         Frame {
             annex_b,
+            end_of_picture: true,
             captured_at: at,
             encoded_at: Some(at),
         }
@@ -814,7 +891,9 @@ mod tests {
         };
         let feedback = TransportFeedback::default();
         feedback.record(report.media_ssrc, &report);
-        assert_eq!(feedback.take(), (5, 1));
+        let sample = feedback.take();
+        assert_eq!((sample.received, sample.lost), (5, 1));
+        assert_eq!(sample.delivery_bps, 0);
     }
 
     #[test]
@@ -841,8 +920,10 @@ mod tests {
                 feedback.record(ssrc, packet);
             }
         }
-        assert_eq!(feedback.take(), (12, 3));
-        assert_eq!(feedback.take(), (0, 0));
+        let sample = feedback.take();
+        assert_eq!((sample.received, sample.lost), (12, 3));
+        let sample = feedback.take();
+        assert_eq!((sample.received, sample.lost), (0, 0));
     }
 
     #[test]
@@ -850,20 +931,49 @@ mod tests {
         let start = Instant::now();
         let mut pacer = Pacer::new(start, 60);
         let bps = 8_000_000;
-        pacer.prepare(start, 60, bps, 16_000, false);
+        pacer.prepare(start, 60, bps, 16_000, false, 0);
         assert_eq!(pacer.allowance(start, bps), 12_500);
-        pacer.prepare(start, 60, bps, 16_000, true);
+        pacer.prepare(start, 60, bps, 16_000, true, 0);
         assert_eq!(pacer.allowance(start, bps), 18_750);
         pacer.charge(start, bps, 16_000);
-        pacer.prepare(start, 60, bps, 16_000, true);
+        pacer.prepare(start, 60, bps, 16_000, true, 0);
         assert_eq!(pacer.deadline(), start + Duration::from_micros(2_800));
         let idle = start + Duration::from_secs(1);
-        pacer.prepare(idle, 60, bps, 200_000, true);
+        pacer.prepare(idle, 60, bps, 200_000, true, 0);
         assert_eq!(pacer.allowance(idle, bps), 12_500);
-        pacer.prepare(idle, 120, bps, 6_000, true);
+        pacer.prepare(idle, 120, bps, 6_000, true, 0);
         assert_eq!(pacer.credit, Duration::from_micros(8_333));
-        pacer.prepare(idle, 60, 100_000_000, 120_000, true);
+        pacer.prepare(idle, 60, 100_000_000, 120_000, true, 0);
         assert_eq!(pacer.credit.as_micros(), 10_614);
+    }
+
+    #[test]
+    fn fast_delivery_brings_a_picture_forward_without_forgiving_wire_debt() {
+        let start = Instant::now();
+        let bps = 8_000_000;
+        let send = |burst_bps, size| {
+            let mut pacer = Pacer::new(start, 30);
+            pacer.prepare(start, 30, bps, size, true, burst_bps);
+            let mut now = start;
+            let mut remaining = size;
+            while remaining != 0 {
+                now = now.max(pacer.deadline());
+                let bytes = remaining.min(pacer.allowance(now, bps).div_ceil(1200) * 1200);
+                assert!(bytes <= 16 * 1200);
+                pacer.charge(now, bps, bytes);
+                remaining -= bytes;
+            }
+            (now, pacer)
+        };
+        let (normal, baseline) = send(0, 33_333);
+        let (early, mut paced) = send(30_000_000, 33_333);
+        assert!(early < normal);
+        assert_eq!(paced.next, baseline.next);
+        paced.prepare(early, 30, bps, 33_333, true, 30_000_000);
+        assert!(paced.burst.is_none());
+        assert!(paced.deadline() > early);
+        assert_eq!(send(40_000_000, 90_000).0, send(0, 90_000).0);
+        assert_eq!(send(9_000_000, 33_333).0, normal);
     }
 
     #[test]
@@ -1090,6 +1200,15 @@ mod tests {
             assert!(frame.pacer_wait > Duration::ZERO);
             assert!(frame.encoded_to_last_rtp.unwrap() >= queued + frame.pacer_wait);
             assert_eq!(peer.stats().codec, Some(VideoCodec::H265));
+            // Validate actual extension negotiation and transport feedback,
+            // including the viewer's RTCP return path.
+            timeout(Duration::from_secs(2), async {
+                while host.take_feedback().received == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
             peer.close().await;
             host.close().await;
         })
@@ -1217,7 +1336,14 @@ mod tests {
             assert_eq!(client.stats().control_status, Some(crate::input::ControlStatus::Ready));
             assert!(granted.borrow().is_none());
             let captured = Instant::now();
-            let sent = sender.frame(frame_at(PICTURE.to_vec(), captured), Pacer::new(captured, 60), 8_000_000)
+            // The SPS/PPS prefix and the IDR arrive separately from the
+            // encoder. Only the final slice must close the access unit.
+            let mut prefix = frame_at(PICTURE[..23].to_vec(), captured);
+            prefix.end_of_picture = false;
+            let partial = sender.frame(prefix, Pacer::new(captured, 60), 8_000_000)
+                .unwrap().await.unwrap();
+            assert!(!partial.end_of_picture && partial.packets > 0);
+            let sent = sender.frame(frame_at(PICTURE[23..].to_vec(), captured), partial.pacer, 8_000_000)
                 .unwrap().await.unwrap();
             let (first, ts) = frames.recv().await.unwrap();
             // The receiving assembler preserves SPS/PPS and the coded slice.
@@ -1250,6 +1376,7 @@ mod tests {
                 .unwrap();
             granted.wait_for(Option::is_some).await.unwrap();
             let motion = client.wait_for_motion().await;
+            assert_eq!(motion.max_retransmits(), Some(0));
             let press = serde_json::json!({"type":"button","button":4,"down":true});
             for event in [
                 serde_json::json!({"type":"relative","dx":17,"dy":-6}),

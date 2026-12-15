@@ -1,3 +1,4 @@
+use super::media::FeedbackSample;
 use crate::{audio, video_repair::Protection};
 use serde::Deserialize;
 use std::collections::VecDeque;
@@ -26,7 +27,10 @@ impl Delivery {
     pub fn observe(&mut self, now: Instant, feedback: RepairFeedback, rtt_ms: Option<f64>) {
         let missed = feedback.expired.saturating_sub(self.previous.expired);
         let saved = feedback.recovered.saturating_sub(self.previous.recovered);
-        self.previous = feedback;
+        // A keyframe request and the heartbeat can race. A stale report
+        // must not cause the next heartbeat to count the same losses twice.
+        self.previous.expired = self.previous.expired.max(feedback.expired);
+        self.previous.recovered = self.previous.recovered.max(feedback.recovered);
         if missed != 0 {
             let repeated = self
                 .first_loss
@@ -66,9 +70,60 @@ pub(super) struct QueueDelay {
     samples: VecDeque<(Instant, f64)>,
     rising: u8,
     near_floor: bool,
+    last_timing: Option<Instant>,
+    delivery_bps: u32,
+    burst_bps: u32,
+    growing: bool,
+    sparse_loss: Option<(Instant, u32, u32)>,
+    pub peak_growth_us: Option<i64>,
 }
 
 impl QueueDelay {
+    pub fn growing(&self) -> bool {
+        self.growing
+    }
+
+    // Two clean reports are needed to raise the intra-frame rate, one noisy
+    // report to revoke it. Keep 20% margin for Wi-Fi bursts and other traffic.
+    pub fn burst_rate(&self, now: Instant) -> u32 {
+        if self
+            .last_timing
+            .is_some_and(|at| now - at < Duration::from_millis(300))
+        {
+            self.burst_bps
+        } else {
+            0
+        }
+    }
+
+    pub fn timing(&mut self, now: Instant, sample: &FeedbackSample, budget: u32) -> Option<u32> {
+        if sample.received == 0 && sample.lost == 0 {
+            return None;
+        }
+        let fresh = self
+            .last_timing
+            .is_some_and(|at| now - at < Duration::from_millis(300));
+        self.last_timing = Some(now);
+        if let Some(growth) = sample.growth_us {
+            let peak = self.peak_growth_us.get_or_insert(growth);
+            *peak = (*peak).max(growth);
+        }
+        let growing = sample.growth_us.is_some_and(|us| us > 5_000);
+        let clean = sample.lost == 0 && sample.growth_us.is_some() && !growing;
+        let delivery = if clean { sample.delivery_bps } else { 0 };
+        self.burst_bps = if fresh {
+            delivery.min(self.delivery_bps) / 5 * 4
+        } else {
+            0
+        };
+        self.delivery_bps = delivery;
+        // A single jump can be reordering or a scheduling hiccup. Two
+        // consecutive rising intervals signal a queue before loss begins.
+        let sustained = fresh && growing && self.growing;
+        self.growing = growing;
+        (sustained && budget > AUTO_FLOOR).then(|| (budget / 10 * 9).max(AUTO_FLOOR))
+    }
+
     pub fn observe(&mut self, now: Instant, rtt_ms: f64) {
         while self
             .samples
@@ -121,8 +176,23 @@ impl QueueDelay {
         received: u32,
         lost: u32,
     ) -> Option<u32> {
-        let total = received.saturating_add(lost);
-        if total < 20 || bps <= AUTO_FLOOR {
+        let mut total = received.saturating_add(lost);
+        if total == 0 || bps <= AUTO_FLOOR {
+            return None;
+        }
+        let mut lost = lost;
+        // Include a recent short report even when this report alone is
+        // large enough. A full frame can immediately follow a small one.
+        let mut first = now;
+        if let Some((at, count, missing)) = self.sparse_loss.take()
+            && now - at < Duration::from_millis(250)
+        {
+            first = at;
+            total = total.saturating_add(count);
+            lost = lost.saturating_add(missing);
+        }
+        if total < 20 {
+            self.sparse_loss = Some((first, total, lost));
             return None;
         }
         let loss = f64::from(lost) / f64::from(total);
@@ -210,11 +280,19 @@ impl AutoProbe {
             self.active_samples = self.active_samples.saturating_add(1);
         }
         self.reported |= loss.is_some();
+        self.observe_clear(frames, loss, clear);
+    }
+
+    pub fn observe_clear(&mut self, frames: u64, loss: Option<f64>, clear: bool) {
         self.clear_samples = if frames > 1 && clear && loss == Some(0.) {
             self.clear_samples.saturating_add(1)
         } else {
             0
         };
+    }
+
+    fn probe_due(&self, elapsed: Duration) -> bool {
+        elapsed >= AUTO_PROBE || (self.clear_samples >= 2 && elapsed >= AUTO_PROBE / 2)
     }
 
     pub fn target(
@@ -230,7 +308,7 @@ impl AutoProbe {
             (bps * 2 / 3).max(AUTO_FLOOR).min(ceiling)
         } else if bps > ceiling {
             ceiling
-        } else if elapsed >= AUTO_PROBE || (self.clear_samples >= 2 && elapsed >= AUTO_PROBE / 2) {
+        } else if self.probe_due(elapsed) {
             // Two consecutive clean reports near the RTT floor allow a faster
             // probe. The demand, growth and resolution limits stay the same.
             // The encoder apportions bits over its configured frame rate. At 13 out of
@@ -258,9 +336,17 @@ impl AutoProbe {
         if congested {
             *self = Self::new(now);
             (bps * 2 / 3).max(AUTO_FLOOR).min(ceiling)
-        } else if now - self.start >= AUTO_PROBE {
+        } else if self.probe_due(now - self.start) {
+            // In manual mode a clear sample requires measured delivery at
+            // least twice the current budget. Recover half that spare capacity
+            // at most, always within the user's cap.
+            let step = if self.clear_samples >= 2 {
+                bps / 2
+            } else {
+                bps / 4
+            };
             *self = Self::new(now);
-            (bps + bps / 4).min(ceiling)
+            (bps + step).min(ceiling)
         } else {
             bps
         }
@@ -272,12 +358,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fresh_delivery_and_queue_growth_control_burst_and_sustained_rates_separately() {
+        let mut queue = QueueDelay::default();
+        let start = Instant::now();
+        let at = |i| start + Duration::from_millis(i);
+        let mut sample = FeedbackSample {
+            received: 80,
+            delivery_bps: 30_000_000,
+            growth_us: Some(1_000),
+            ..Default::default()
+        };
+        let budget = 8_000_000;
+        assert_eq!(queue.timing(at(0), &sample, budget), None);
+        assert_eq!(queue.burst_rate(at(0)), 0);
+        sample.delivery_bps = 40_000_000;
+        queue.timing(at(100), &sample, budget);
+        assert_eq!(queue.burst_rate(at(100)), 24_000_000);
+        assert_eq!(queue.burst_rate(at(400)), 0);
+        sample.growth_us = Some(6_000);
+        assert_eq!(queue.timing(at(500), &sample, budget), None);
+        assert_eq!(queue.burst_rate(at(500)), 0);
+        assert_eq!(queue.timing(at(600), &sample, budget), Some(7_200_000));
+        assert_eq!(queue.timing(at(700), &sample, AUTO_FLOOR), None);
+        sample.growth_us = Some(0);
+        queue.timing(at(800), &sample, budget);
+        queue.timing(at(900), &sample, budget);
+        assert_eq!(queue.burst_rate(at(900)), 32_000_000);
+        sample.lost = 1;
+        queue.timing(at(1000), &sample, budget);
+        assert_eq!(queue.burst_rate(at(1000)), 0);
+    }
+
+    #[test]
     fn repair_requires_expired_media_and_stops_after_a_quiet_period() {
         let t = Instant::now();
         let mut delivery = Delivery::default();
         let feedback = |expired, recovered| RepairFeedback { expired, recovered };
         delivery.observe(t, feedback(0, 0), Some(80.));
         assert_eq!(delivery.mode(t), Protection::Off);
+        delivery.observe(t, feedback(1, 0), Some(8.));
+        // A stale heartbeat racing an early repair report cannot replay a loss.
+        delivery.observe(t, feedback(0, 0), Some(8.));
         delivery.observe(t, feedback(1, 0), Some(8.));
         assert_eq!(delivery.mode(t), Protection::Off);
         let next = t + Duration::from_secs(2);
@@ -298,6 +419,31 @@ mod tests {
         let later = saved + Duration::from_secs(12);
         delivery.observe(later, feedback(5, 1), Some(25.));
         assert_eq!(delivery.mode(later), Protection::Reference);
+    }
+
+    #[test]
+    fn manual_recovery_waits_for_two_fresh_intervals_of_spare_capacity() {
+        let t = Instant::now();
+        for (clear, loss, expected) in [
+            (true, Some(0.), 6_000_000),
+            (false, Some(0.), 4_000_000),
+            (true, Some(0.01), 4_000_000),
+            (true, None, 4_000_000),
+        ] {
+            let mut probe = AutoProbe::new(t);
+            probe.observe_clear(60, loss, clear);
+            probe.observe_clear(60, Some(0.), true);
+            let next = probe.manual_target(t + AUTO_PROBE / 2, 4_000_000, 8_000_000, false);
+            assert_eq!(next, expected);
+        }
+        let mut probe = AutoProbe::new(t);
+        for _ in 0..2 {
+            probe.observe_clear(60, Some(0.), true);
+        }
+        assert_eq!(
+            probe.manual_target(t + AUTO_PROBE / 2, 7_000_000, 8_000_000, false),
+            8_000_000
+        );
     }
 
     #[test]
@@ -344,6 +490,30 @@ mod tests {
     }
 
     #[test]
+    fn sparse_loss_accumulates_only_in_a_short_window() {
+        let t = Instant::now();
+        let mut queue = QueueDelay::default();
+        let mut update = |ms, lost| {
+            queue.loss_backoff(t + Duration::from_millis(ms), 1_200_000, 10 - lost, lost)
+        };
+        assert_eq!(update(0, 1), None);
+        assert_eq!(update(100, 1), Some(1_140_000));
+        assert_eq!(update(200, 1), None);
+        assert_eq!(update(500, 0), None);
+        assert_eq!(update(600, 0), None);
+    }
+
+    #[test]
+    fn full_report_includes_previous_sparse_losses_once() {
+        let t = Instant::now();
+        let mut queue = QueueDelay::default();
+        assert_eq!(queue.loss_backoff(t, 8_000_000, 11, 4), None);
+        let next = t + Duration::from_millis(100);
+        assert_eq!(queue.loss_backoff(next, 8_000_000, 25, 0), Some(7_600_000));
+        assert_eq!(queue.loss_backoff(next, 8_000_000, 25, 0), None);
+    }
+
+    #[test]
     fn short_window_loss_backs_off_in_bounded_steps() {
         let t = Instant::now();
         let mut queue = QueueDelay::default();
@@ -351,7 +521,8 @@ mod tests {
         assert_eq!(queue.loss_backoff(t, 8_000_000, 97, 3), None);
         // Too few packets in the window to judge.
         assert_eq!(queue.loss_backoff(t, 8_000_000, 10, 9), None);
-        assert_eq!(queue.loss_backoff(t, 8_000_000, 90, 10), Some(7_600_000));
+        // The combined window lost 19 out of 119 packets.
+        assert_eq!(queue.loss_backoff(t, 8_000_000, 90, 10), Some(7_361_345));
         assert_eq!(queue.loss_backoff(t, 8_000_000, 20, 80), Some(5_600_000));
         assert_eq!(queue.loss_backoff(t, 1_200_000, 50, 50), Some(AUTO_FLOOR));
         assert_eq!(queue.loss_backoff(t, AUTO_FLOOR, 50, 50), None);

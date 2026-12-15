@@ -13,6 +13,7 @@ pub(super) struct Counters {
     bytes: u64,
     packets: u64,
     frames: u64,
+    partial_failed: bool,
     write_time: Duration,
     pacer_wait: Duration,
     encoded_to_last_rtp: Vec<Duration>,
@@ -40,6 +41,7 @@ impl Counters {
             bytes: 0,
             packets: 0,
             frames: 0,
+            partial_failed: false,
             write_time: Duration::ZERO,
             pacer_wait: Duration::ZERO,
             encoded_to_last_rtp: Vec::new(),
@@ -62,16 +64,23 @@ impl Counters {
         }
     }
 
-    pub fn sent(&mut self, sent: &SentFrame) {
+    pub fn sent(&mut self, sent: &SentFrame) -> bool {
         self.packets += sent.packets;
-        let Some(frame) = &sent.completed else { return };
+        let Some(frame) = &sent.completed else {
+            self.partial_failed = !sent.end_of_picture;
+            return false;
+        };
         self.write_time += frame.work;
-        self.frames += 1;
         self.bytes += frame.bytes;
         self.pacer_wait += frame.pacer_wait;
+        if !sent.end_of_picture || std::mem::take(&mut self.partial_failed) {
+            return false;
+        }
+        self.frames += 1;
         if let Some(elapsed) = frame.encoded_to_last_rtp {
             self.encoded_to_last_rtp.push(elapsed);
         }
+        true
     }
 
     fn take_rtp_latency(&mut self) -> (Option<f64>, Option<f64>) {
@@ -102,8 +111,50 @@ impl Counters {
         }
     }
 
-    pub fn feedback(&mut self, feedback: RepairFeedback, now: Instant) {
-        self.delivery.observe(now, feedback, self.rtt_ms)
+    pub async fn feedback(
+        &mut self,
+        feedback: RepairFeedback,
+        now: Instant,
+        source: &Stream,
+        rtc: &mut Transport,
+    ) -> Result<(), String> {
+        rtc.prepare_repair().await;
+        self.delivery.observe(now, feedback, self.rtt_ms);
+        let previous = self.protection;
+        if self.delivery.mode(now) != previous {
+            self.update_protection(source, rtc, now, self.sound);
+            if self.protection != previous {
+                rtc.try_send(json!({
+                    "type": "repair-mode",
+                    "active": self.protection != Protection::Off
+                }))
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn update_protection(
+        &mut self,
+        source: &Stream,
+        rtc: &mut Transport,
+        now: Instant,
+        include_audio: bool,
+    ) {
+        let mode = self.delivery.mode(now);
+        let offered = MediaRates::new(self.budget, include_audio, mode);
+        let active = rtc.set_protection(mode, offered.repair);
+        let rates = if active == mode {
+            offered
+        } else {
+            MediaRates::new(self.budget, include_audio, active)
+        };
+        if rates.video != self.rates.video {
+            source.set_bitrate(rates.video);
+        }
+        self.rates = rates;
+        self.sound = include_audio;
+        self.protection = active;
     }
 
     pub fn can_finish_early(&self, now: Instant) -> bool {
@@ -113,10 +164,15 @@ impl Counters {
             && self.protection == Protection::Off
     }
 
+    pub fn burst_rate(&self, now: Instant) -> u32 {
+        self.queue.burst_rate(now)
+    }
+
     /// Reacts to transport feedback between the one-second samples.
     pub fn react(&mut self, source: &Stream, rtc: &Transport, now: Instant) {
-        let (received, lost) = rtc.take_feedback();
-        if lost != 0 {
+        let sample = rtc.take_feedback();
+        let delay_cut = self.queue.timing(now, &sample, self.budget);
+        if sample.lost != 0 || self.queue.growing() {
             self.clean_report = None;
         }
         // Packets sent before the last cut are still reported lost for about an RTT.
@@ -125,12 +181,15 @@ impl Counters {
         if self.backoff.is_some_and(|at| now - at < settle) {
             return;
         }
-        let Some(budget) = self.queue.loss_backoff(now, self.budget, received, lost) else {
+        let loss_cut = self
+            .queue
+            .loss_backoff(now, self.budget, sample.received, sample.lost);
+        let Some(budget) = loss_cut.into_iter().chain(delay_cut).min() else {
             return;
         };
         self.budget = budget;
         self.backoff = Some(now);
-        // Hold any increase for a full probe period after the loss.
+        // Discard evidence of spare capacity from before the cut.
         self.probe = AutoProbe::new(now);
         self.rates = MediaRates::new(budget, self.sound, self.protection);
         source.set_bitrate(self.rates.video);
@@ -188,6 +247,13 @@ impl Counters {
             self.clean_report = Some(now);
         }
         if let Some(mbps) = options.bitrate_mbps {
+            // A reopened link can deliver bursts much faster than the reduced
+            // budget. Require two clean intervals near the RTT floor before
+            // shortening recovery. A quiet but still narrow link probes slowly.
+            let spare = self.clean_report.is_some()
+                && self.queue.near_baseline(now)
+                && self.burst_rate(now) >= self.budget.saturating_mul(2);
+            self.probe.observe_clear(self.frames, loss, spare);
             self.budget =
                 self.probe
                     .manual_target(now, self.budget, u32::from(mbps) * 1_000_000, congested);
@@ -206,21 +272,10 @@ impl Counters {
                 congested,
             );
         }
-        let mode = self.delivery.mode(now);
         let include_audio = sound.as_ref().is_some_and(|s| s.state != "unavailable");
-        let offered = MediaRates::new(self.budget, include_audio, mode);
-        let active = rtc.set_protection(mode, offered.repair).await;
-        let rates = if active == mode {
-            offered
-        } else {
-            MediaRates::new(self.budget, include_audio, active)
-        };
-        if rates.video != self.rates.video {
-            source.set_bitrate(rates.video);
-        }
-        self.rates = rates;
-        self.sound = include_audio;
-        self.protection = active;
+        self.update_protection(source, rtc, now, include_audio);
+        let rates = self.rates;
+        let active = self.protection;
         let capture =
             CaptureInterval::new(std::mem::replace(&mut self.prev, stats), stats, seconds);
         #[cfg(windows)]
@@ -228,7 +283,7 @@ impl Counters {
         #[cfg(not(windows))]
         let windows_api: Option<crate::capture::WindowsCaptureApi> = None;
         let (send_ms, send_p95_ms) = self.take_rtp_latency();
-        let sample = json!({
+        let mut sample = json!({
             "width": width,
             "height": height,
             "codec": source.codec().mime(),
@@ -271,6 +326,13 @@ impl Counters {
             "encodeMs": null,
             "fractionLost": loss
         });
+        sample["twccBurstKbps"] = json!(if self.can_finish_early(now) {
+            self.burst_rate(now) / 1000
+        } else {
+            0
+        });
+        sample["twccPeakGrowthMs"] =
+            json!(self.queue.peak_growth_us.take().map(|us| us as f64 / 1000.));
         self.last = now;
         self.bytes = 0;
         self.frames = 0;
@@ -309,6 +371,7 @@ mod tests {
         let now = Instant::now();
         let mut counts = Counters::new(now, Stats::default(), 8_000_000, false);
         let mut sent = SentFrame {
+            end_of_picture: true,
             packets: 0,
             completed: None,
             pacer: Pacer::new(now, 60),
@@ -337,5 +400,19 @@ mod tests {
             counts.sent(&sent);
         }
         assert_eq!(counts.take_rtp_latency(), (Some(10.5), Some(19.0)));
+        let frames = counts.frames;
+        sent.end_of_picture = false;
+        assert!(!counts.sent(&sent));
+        assert_eq!(counts.frames, frames);
+        sent.end_of_picture = true;
+        assert!(counts.sent(&sent));
+        assert_eq!(counts.frames, frames + 1);
+        sent.end_of_picture = false;
+        let last = sent.completed.take();
+        assert!(!counts.sent(&sent));
+        sent.completed = last;
+        sent.end_of_picture = true;
+        assert!(!counts.sent(&sent));
+        assert!(counts.sent(&sent));
     }
 }
