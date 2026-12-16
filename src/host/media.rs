@@ -104,6 +104,8 @@ pub(super) struct FeedbackSample {
     pub received: u32,
     pub lost: u32,
     pub growth_us: Option<i64>,
+    pub peak_growth_us: i32,
+    pub sustained_delay: bool,
     pub delivery_bps: u32,
     pub pressure_bps: Option<u32>,
 }

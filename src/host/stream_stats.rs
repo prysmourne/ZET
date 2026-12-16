@@ -25,6 +25,7 @@ pub(super) struct Counters {
     prev: Stats,
     probe: AutoProbe,
     budget: u32,
+    restore_to: u32,
     pub rates: MediaRates,
     delivery: Delivery,
     queue: QueueDelay,
@@ -53,6 +54,7 @@ impl Counters {
             prev,
             probe: AutoProbe::new(start),
             budget,
+            restore_to: 0,
             rates: MediaRates::new(budget, sound, Default::default(), z1),
             delivery: Delivery::default(),
             queue: QueueDelay::default(),
@@ -153,6 +155,9 @@ impl Counters {
         if rates.video != self.rates.video {
             source.set_bitrate(rates.video);
         }
+        if rates.video + rates.repair < self.rates.video + self.rates.repair {
+            rtc.limit_in_flight(rates.video + rates.repair);
+        }
         self.rates = rates;
         self.sound = include_audio;
         self.protection = active;
@@ -172,43 +177,57 @@ impl Counters {
         self.queue.burst_rate(now)
     }
 
-    // Only the packet clock changes. The encoder, audio and parity retain
-    // their allocations. Large pictures need stronger evidence of spare
-    // capacity. A stale or loaded path always uses the ordinary pacer.
-    pub fn pacing_rate(&self, now: Instant, fps: u16, bytes: usize, z1: bool) -> u32 {
-        if !z1 {
-            return self.rates.video;
+    // Z1 charges both original and parity datagrams to the same pacer.
+    // The encoder and retransmission budgets must not inherit burst capacity.
+    pub fn pacing_rate(&self, z1: bool) -> u32 {
+        if z1 {
+            self.rates.video + self.rates.repair
+        } else {
+            self.rates.video
         }
-        // Z1 charges both original and parity datagrams to the same pacer.
-        // Limiting it to the encoder share would charge FEC twice and leave
-        // a growing backlog even when the network is clear.
-        let base = self.rates.video + self.rates.repair;
-        if !self.clear_path(now) {
-            return base;
-        }
-        let available = self.burst_rate(now);
-        let large = bytes as u64 * 8 * u64::from(fps) > u64::from(base) * 2;
-        if (large || self.protection != Protection::Off) && available < base.saturating_mul(3) {
-            return base;
-        }
-        // Pacer includes 25% wire headroom; keep the resulting wire clock
-        // inside the measured capacity even when the network is faster.
-        (available / 5 * 4).clamp(base, base.saturating_mul(if large { 2 } else { 3 }))
     }
 
-    // After a cut, VideoToolbox can spend the entire new allocation at
-    // half frame rate. Once the route reopens the pacer no longer blocks,
-    // but that encoder limit persists. Quiet desktops must not trigger it.
-    fn recovery_needed(&self, fps: u16, seconds: f64) -> bool {
+    // Both fast feedback and the one-second controller can reduce the
+    // budget. Further cuts must not erase the previous operating point.
+    fn track_budget(&mut self, previous: u32) {
+        if self.budget < previous {
+            self.restore_to = self.restore_to.max(previous);
+        } else if self.budget >= self.restore_to {
+            self.restore_to = 0;
+        }
+    }
+
+    fn recovery_rate(&self, fps: u16, seconds: f64, peak: u32, recent: u32) -> u32 {
         let frames = self.frames as f64;
         let target = f64::from(fps);
+        let full_fps = frames >= seconds * target * 0.8;
+        let spare = peak >= self.budget.saturating_mul(2);
         let paced = self.frames != 0 && self.pacer_wait.as_secs_f64() * target >= 2. * frames;
-        paced
-            || (self.backoff.is_some()
-                && self.queue.clean_interval()
-                && self.frames > 1
-                && frames < seconds * target * 0.8
-                && self.bytes as f64 * 8. >= seconds * f64::from(self.rates.video) * 0.8)
+        let busy = self.restore_to > self.budget
+            && self.queue.clean_interval()
+            && self.frames > 1
+            && self.bytes as f64 * 8. >= seconds * f64::from(self.rates.video) * 0.8;
+        if spare && (paced || (busy && !full_fps)) {
+            // VideoToolbox can spend the whole allocation at half frame rate
+            // even after the pacer stops blocking.
+            peak / 5 * 4
+        } else if busy && spare && recent >= self.budget.saturating_mul(4) {
+            // At full FPS, double the budget only with two fresh measurements
+            // showing at least twice the maximum proposed allocation.
+            self.restore_to
+        } else if busy
+            && full_fps
+            && peak == 0
+            && recent == 0
+            && self.bytes < self.frames * (4 * crate::z1::PART as u64)
+            && self.queue.peak_growth_us.is_some_and(|us| us <= 1_000)
+        {
+            // A whole second of tiny pictures can give no burst sample.
+            // Probe in half steps only with sub-millisecond queue growth.
+            self.restore_to.min(self.budget + self.budget / 8)
+        } else {
+            0
+        }
     }
 
     fn feedback_budget(
@@ -218,7 +237,11 @@ impl Counters {
         z1: bool,
     ) -> Option<u32> {
         let mut delay_cut = self.queue.timing(now, sample, self.budget);
-        if z1 {
+        if z1
+            && sample
+                .growth_us
+                .is_some_and(|us| us > crate::z1::QUEUE_GROWTH_US)
+        {
             delay_cut = delay_cut
                 .map(|target| QueueDelay::drain_target(self.budget, target, sample.delivery_bps));
         }
@@ -247,7 +270,8 @@ impl Counters {
         let Some(budget) = self.feedback_budget(now, &rtc.take_feedback(), rtc.using_z1()) else {
             return;
         };
-        self.budget = budget;
+        let previous = std::mem::replace(&mut self.budget, budget);
+        self.track_budget(previous);
         self.clean_report = None;
         self.backoff = Some(now);
         // Discard evidence of spare capacity from before the cut.
@@ -310,6 +334,11 @@ impl Counters {
         }
         let previous_budget = self.budget;
         let capacity = std::mem::take(&mut self.queue.peak_burst_bps);
+        let recovery = if rtc.using_z1() && loss == Some(0.) && self.clear_path(now) {
+            self.recovery_rate(fps, seconds, capacity, rtc.z1_capacity(now))
+        } else {
+            0
+        };
         if let Some(mbps) = options.bitrate_mbps {
             // A reopened link can deliver bursts much faster than the reduced
             // budget. Require two clean intervals near the RTT floor before
@@ -348,30 +377,24 @@ impl Counters {
                     .budget
                     .max((spare / 2).min(previous_budget * 2).min(ceiling));
             }
-            if rtc.using_z1() {
-                self.budget = self
-                    .queue
-                    .limit_auto_growth(previous_budget, self.budget, capacity);
-            }
         }
-        // Restore only on two clean delivery estimates with spare capacity,
-        // zero reported loss and a round trip near the recent floor.
-        if rtc.using_z1()
-            && self.clear_path(now)
-            && capacity >= previous_budget.saturating_mul(2)
-            && self.recovery_needed(fps, seconds)
-        {
+        if rtc.using_z1() {
+            self.budget = self.queue.limit_growth(
+                previous_budget,
+                self.budget,
+                capacity,
+                self.restore_to > previous_budget,
+            );
+        }
+        if recovery > self.budget {
             let cap = options.bitrate_mbps.map_or_else(
                 || auto_ceiling(width, height, fps),
                 |mbps| u32::from(mbps) * 1_000_000,
             );
-            self.budget = self.budget.max(
-                (capacity / 5 * 4)
-                    .min(previous_budget.saturating_mul(2))
-                    .min(cap),
-            );
+            self.budget = self.budget.max(recovery.min(previous_budget * 2).min(cap));
         }
         self.budget = self.queue.limit_probe(now, previous_budget, self.budget);
+        self.track_budget(previous_budget);
         let include_audio = sound.as_ref().is_some_and(|s| s.state != "unavailable");
         self.update_protection(source, rtc, now, include_audio);
         let rates = self.rates;
@@ -459,19 +482,100 @@ mod tests {
         c.bytes = 2_103_000 / 8;
         c.pacer_wait = Duration::from_millis(60);
         c.queue.peak_growth_us = Some(1_000);
-        assert!(!c.recovery_needed(60, 1.));
-        c.backoff = Some(now);
-        assert!(c.recovery_needed(60, 1.));
-        assert!(!c.recovery_needed(30, 1.));
+        let rate = |c: &Counters, fps| c.recovery_rate(fps, 1., 8_000_000, 0);
+        assert_eq!(rate(&c, 60), 0);
+        c.track_budget(8_000_000);
+        assert_eq!(rate(&c, 60), 6_400_000);
+        assert_eq!(rate(&c, 30), 0);
         c.queue.peak_growth_us = Some(9_000);
-        assert!(!c.recovery_needed(60, 1.));
+        assert_eq!(rate(&c, 60), 0);
         c.queue.peak_growth_us = Some(1_000);
         c.bytes /= 4;
-        assert!(!c.recovery_needed(60, 1.));
+        assert_eq!(rate(&c, 60), 0);
         c.pacer_wait = Duration::from_millis(1_010);
-        assert!(c.recovery_needed(60, 1.));
+        assert_eq!(rate(&c, 60), 6_400_000);
         c.frames = 0;
-        assert!(!c.recovery_needed(60, 1.));
+        assert_eq!(rate(&c, 60), 0);
+    }
+
+    #[test]
+    fn full_rate_recovery_requires_current_spare_capacity_and_ends_at_the_old_budget() {
+        let mut c = Counters::new(Instant::now(), Stats::default(), 4_000_000, true, true);
+        c.frames = 60;
+        c.bytes = 3_600_000 / 8;
+        c.queue.peak_growth_us = Some(1_000);
+        let rate = |c: &Counters, recent| c.recovery_rate(60, 1., 32_000_000, recent);
+        assert_eq!(rate(&c, 32_000_000), 0);
+        c.track_budget(7_500_000);
+        assert_eq!(rate(&c, 0), 0);
+        assert_eq!(rate(&c, 15_999_999), 0);
+        assert_eq!(rate(&c, 16_000_000), 7_500_000);
+        c.queue.peak_growth_us = Some(9_000);
+        assert_eq!(rate(&c, 32_000_000), 0);
+        c.queue.peak_growth_us = Some(1_000);
+        c.bytes /= 4;
+        assert_eq!(rate(&c, 32_000_000), 0);
+        c.bytes *= 4;
+        c.budget = 3_000_000;
+        c.track_budget(4_000_000);
+        assert_eq!(c.restore_to, 7_500_000);
+        c.budget = 7_500_000;
+        c.track_budget(3_000_000);
+        assert_eq!(c.restore_to, 0);
+        assert_eq!(rate(&c, 32_000_000), 0);
+    }
+
+    #[test]
+    fn no_burst_evidence_allows_only_a_small_probe_after_a_quiet_busy_interval() {
+        let mut c = Counters::new(Instant::now(), Stats::default(), 4_000_000, true, true);
+        c.frames = 240;
+        c.bytes = 3_600_000 / 8;
+        c.track_budget(8_000_000);
+        c.queue.peak_growth_us = Some(900);
+        assert_eq!(c.recovery_rate(240, 1., 0, 0), 4_500_000);
+        assert_eq!(c.recovery_rate(240, 1., 5_000_000, 0), 0);
+        c.frames = 60;
+        assert_eq!(c.recovery_rate(60, 1., 0, 0), 0);
+        c.frames = 240;
+        c.queue.peak_growth_us = Some(1_500);
+        assert_eq!(c.recovery_rate(240, 1., 0, 0), 0);
+        c.queue.peak_growth_us = Some(500);
+        c.frames = 20;
+        assert_eq!(c.recovery_rate(240, 1., 0, 0), 0);
+    }
+
+    #[test]
+    fn slow_queue_growth_reverses_a_probe_without_waiting_for_more_packets() {
+        let start = Instant::now();
+        let mut c = Counters::new(start, Stats::default(), 5_000_000, true, true);
+        let sample = super::super::media::FeedbackSample {
+            sustained_delay: true,
+            ..Default::default()
+        };
+        assert_eq!(c.feedback_budget(start, &sample, true), Some(4_500_000));
+        c.backoff = Some(start);
+        assert_eq!(c.feedback_budget(start, &sample, true), None);
+    }
+
+    #[test]
+    fn only_sustained_growth_drains_at_the_short_picture_rate() {
+        let start = Instant::now();
+        let mut c = Counters::new(start, Stats::default(), 8_000_000, true, true);
+        let sample = super::super::media::FeedbackSample {
+            received: 12,
+            growth_us: Some(8_600),
+            delivery_bps: 4_820_833,
+            ..Default::default()
+        };
+        assert_eq!(c.feedback_budget(start, &sample, true), None);
+        let now = start + Duration::from_millis(25);
+        assert_eq!(c.feedback_budget(now, &sample, true), Some(4_000_000));
+        let overlapping = super::super::media::FeedbackSample {
+            sustained_delay: true,
+            ..sample
+        };
+        assert_eq!(c.feedback_budget(now, &overlapping, true), Some(4_000_000));
+        assert_eq!(c.queue.burst_rate(now), 0);
     }
 
     #[test]
@@ -516,8 +620,8 @@ mod tests {
         for mode in [Protection::Off, Protection::Reference, Protection::Strong] {
             c.rates = MediaRates::new(c.budget, true, mode, true);
             c.protection = mode;
-            assert_eq!(c.pacing_rate(now, 60, 8192, true), 7_680_000);
-            assert_eq!(c.pacing_rate(now, 60, 8192, false), c.rates.video);
+            assert_eq!(c.pacing_rate(true), 7_680_000);
+            assert_eq!(c.pacing_rate(false), c.rates.video);
         }
         assert!(c.rates.repair >= 2 * (crate::z1::MTU as u32 + 48) * 8 * 60);
     }

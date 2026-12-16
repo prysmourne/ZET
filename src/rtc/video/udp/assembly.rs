@@ -1,8 +1,9 @@
 //! Bounded picture reorder, single-retry gap repair and staggered XOR parity.
-//! A complete picture goes straight to the decoder. Only gaps start timers.
+//! Complete pictures go straight to the decoder unless its queue just filled.
 use super::{Output, Unit, VideoCodec};
 use crate::{
     rtc::payload::annex_b,
+    video_codec::MAX_SPARE,
     z1::{self, MAX_AU, MAX_NACK, PART, Part},
 };
 use std::{
@@ -15,6 +16,10 @@ const MAX_PENDING: usize = 5;
 const MAX_GROUPS: usize = 32;
 const NACK_DELAY: Duration = Duration::from_millis(1);
 const GAP: Duration = super::super::REORDER;
+const DECODE_TURN: Duration = Duration::from_millis(1);
+// A whole lost picture has no size hint. Request the two parts covered by
+// the sender's minimum retry bucket together. The sender ignores unsent parts.
+const LOST_PREFIX: [u16; 2] = [0, 1];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Status {
@@ -45,6 +50,7 @@ struct Picture {
     scanned: usize,
     paced: bool,
     parts: Vec<Status>,
+    size: usize,
     bytes: Vec<u8>,
     parity: Vec<Parity>,
     nack: Option<Instant>,
@@ -55,7 +61,12 @@ impl Picture {
     fn new(info: Part, now: Instant, mut bytes: Vec<u8>) -> Self {
         let size = info.bytes as usize;
         let count = size.div_ceil(PART);
-        bytes.resize(size, 0);
+        bytes.clear();
+        if size > MAX_SPARE {
+            bytes.reserve_exact(size);
+        } else {
+            bytes.reserve(size);
+        }
         Self {
             id: info.frame,
             stamp: info.timestamp,
@@ -65,11 +76,24 @@ impl Picture {
             high: 0,
             scanned: 0,
             paced: false,
+            size,
             bytes,
             parts: vec![Status::Missing; count],
             parity: Vec::new(),
             nack: None,
             recovered: Vec::new(),
+        }
+    }
+
+    // Consecutive parts initialize the buffer exactly once. A gap requires
+    // indexed writes, but only Present parts can be read by parity repair.
+    fn write(&mut self, index: usize, data: &[u8]) {
+        let start = index * PART;
+        if start == self.bytes.len() {
+            self.bytes.extend_from_slice(data);
+        } else {
+            self.bytes.resize(self.size, 0);
+            self.bytes[start..start + data.len()].copy_from_slice(data);
         }
     }
 
@@ -97,8 +121,8 @@ impl Picture {
                     );
                 }
             }
-            let end = self.bytes.len().min((missing + 1) * PART);
-            self.bytes[missing * PART..end].copy_from_slice(&parity.bytes[..end - missing * PART]);
+            let len = (self.size - missing * PART).min(PART);
+            self.write(missing, &parity.bytes[..len]);
             self.parts[missing] = Status::Present;
             self.missing -= 1;
             self.recovered.push(Recovery {
@@ -114,7 +138,7 @@ impl Picture {
     }
 
     fn announce_end(&mut self, now: Instant) {
-        if self.missing == 0 || self.high == self.parts.len() {
+        if self.missing == 0 || self.high == self.parts.len() || now >= self.deadline() {
             return;
         }
         // An END or a newer picture can be the first evidence that a paced
@@ -134,7 +158,7 @@ impl Picture {
         now: Instant,
         out: &mut impl Output,
     ) -> bool {
-        if self.stamp != part.timestamp || self.bytes.len() != part.bytes as usize {
+        if self.stamp != part.timestamp || self.size != part.bytes as usize {
             return false;
         }
         let index = usize::from(part.index);
@@ -178,7 +202,7 @@ impl Picture {
                     parity: false,
                 });
             }
-            self.bytes[index * PART..index * PART + data.len()].copy_from_slice(data);
+            self.write(index, data);
             self.parts[index] = Status::Present;
             // The sender marks only the tail parts in the same paced burst.
             // A size alone does not mean the last packet has been sent yet.
@@ -221,7 +245,7 @@ impl Picture {
         let mut scanned = self.scanned;
         for (i, &status) in self.parts.iter().enumerate().take(limit).skip(self.scanned) {
             scanned = i + 1;
-            if status == Status::Missing {
+            if status != Status::Present {
                 indices[n] = i as u16;
                 n += 1;
                 if n == MAX_NACK {
@@ -252,6 +276,7 @@ pub(super) struct Assembly {
     pub delivered: u32,
     confirmations: VecDeque<(Instant, u32, Recovery)>,
     requested_frame: Option<u32>,
+    last_output: Option<Instant>,
 }
 
 impl Assembly {
@@ -268,6 +293,7 @@ impl Assembly {
             delivered: 0,
             confirmations: VecDeque::new(),
             requested_frame: None,
+            last_output: None,
         }
     }
 
@@ -278,8 +304,33 @@ impl Assembly {
         out.recover();
     }
 
+    fn convert(&mut self, bytes: &mut Vec<u8>) -> bool {
+        self.unit.bytes.clear();
+        self.unit.picture = None;
+        let len = {
+            let Some(mut nals) = annex_b(bytes) else {
+                return false;
+            };
+            let Some(first) = nals.next() else {
+                return false;
+            };
+            if first.len() + 4 != bytes.len() {
+                return self.unit.nal(first) && nals.all(|nal| self.unit.nal(nal));
+            }
+            // A single four-byte start code occupies exactly the space needed
+            // by the decoder's length prefix. The whole AU was bounded on input.
+            if !self.unit.record_nal(first) {
+                return false;
+            }
+            first.len() as u32
+        };
+        bytes[..4].copy_from_slice(&len.to_be_bytes());
+        std::mem::swap(&mut self.unit.bytes, bytes);
+        true
+    }
+
     fn pop(&mut self, out: &mut impl Output, now: Instant) {
-        let picture = self.pending.pop_front().unwrap();
+        let mut picture = self.pending.pop_front().unwrap();
         if self.expected < picture.id {
             self.loss(
                 (picture.id - self.expected).min(u32::from(u16::MAX)) as u16,
@@ -290,14 +341,13 @@ impl Assembly {
         if picture.missing != 0 {
             self.loss(picture.missing as u16, out);
         } else {
-            self.unit.bytes.clear();
-            self.unit.picture = None;
-            if annex_b(&picture.bytes).is_some_and(|mut nals| nals.all(|nal| self.unit.nal(nal))) {
+            if self.convert(&mut picture.bytes) {
                 if self
                     .unit
                     .emit(picture.stamp, now.duration_since(picture.first), out)
                 {
                     self.delivered = picture.id;
+                    self.last_output = Some(now);
                     // A retry or parity can beat a reordered original. Count
                     // a loss only if the original stays missing for one GAP.
                     for repair in picture.recovered {
@@ -313,7 +363,9 @@ impl Assembly {
                 out.recover();
             }
         }
-        self.spare = picture.bytes;
+        if picture.bytes.capacity() <= MAX_SPARE {
+            self.spare = picture.bytes;
+        }
     }
 
     pub fn push(
@@ -325,15 +377,18 @@ impl Assembly {
         out: &mut impl Output,
     ) -> bool {
         self.expire(now, out);
-        if matches!(kind, z1::VIDEO | z1::LAST) && !self.confirmations.is_empty() {
-            self.confirmations
-                .retain(|(_, frame, repair)| *frame != info.frame || repair.index != info.index);
+        if info.frame < self.expected {
+            if matches!(kind, z1::VIDEO | z1::LAST) {
+                self.confirmations.retain(|(_, frame, repair)| {
+                    *frame != info.frame || repair.index != info.index
+                });
+            }
+            return false;
         }
         let size = info.bytes as usize;
         let index = usize::from(info.index);
         let count = size.div_ceil(PART);
-        if info.frame < self.expected
-            || info.frame == u32::MAX
+        if info.frame == u32::MAX
             || size > MAX_AU
             || index >= count
             || (kind != z1::END && payload.len() != (size - index * PART).min(PART))
@@ -359,8 +414,17 @@ impl Assembly {
         let at = if let Some(i) = self.pending.iter().position(|p| p.id == info.frame) {
             i
         } else {
+            // An earlier complete picture may still be waiting on the
+            // decoder when the reorder window for this hole runs out.
+            if self
+                .pending
+                .iter()
+                .any(|p| p.id > info.frame && now.duration_since(p.first) >= GAP)
+            {
+                return false;
+            }
             while self.pending.len() >= MAX_PENDING
-                || self.pending.iter().map(|p| p.bytes.len()).sum::<usize>() + size > MAX_AU
+                || self.pending.iter().map(|p| p.size).sum::<usize>() + size > MAX_AU
             {
                 self.pop(out, now);
                 if info.frame < self.expected {
@@ -372,21 +436,35 @@ impl Assembly {
                 self.pending[i - 1].announce_end(now);
             }
             let mut picture = Picture::new(info, now, std::mem::take(&mut self.spare));
+            if self.requested_frame == Some(info.frame) {
+                // Allow a pair to arrive together. A rate-limited sender may
+                // have returned just one part, so keep the prefix in the
+                // first scan for a single follow-up on any remaining gap.
+                picture.nack = Some(now + NACK_DELAY * 2);
+                for part in picture.parts.iter_mut().take(LOST_PREFIX.len()) {
+                    *part = Status::Requested;
+                }
+            }
             if i < self.pending.len() {
                 picture.announce_end(now);
             }
             self.pending.insert(i, picture);
             i
         };
+        // A ready predecessor waiting on the player must not extend this
+        // picture's reorder window. Report the loss in order during drain.
+        if at != 0 && self.pending[at].missing != 0 && now >= self.pending[at].deadline() {
+            return false;
+        }
         if !self.pending[at].insert(kind, info, payload, now, out) {
             return false;
         }
-        while self
+        if self
             .pending
             .front()
             .is_some_and(|p| p.id == self.expected && p.missing == 0)
         {
-            self.pop(out, now);
+            self.drain(now, out);
         }
         true
     }
@@ -405,6 +483,10 @@ impl Assembly {
         if confirmed != 0 {
             out.fec_confirmed(confirmed);
         }
+        self.drain(now, out);
+    }
+
+    fn drain(&mut self, now: Instant, out: &mut impl Output) {
         while let Some(first) = self.pending.front() {
             if first.id > self.expected {
                 if now < first.first + GAP {
@@ -418,6 +500,17 @@ impl Assembly {
                 continue;
             }
             if first.missing != 0 && now < first.deadline() {
+                break;
+            }
+            // A single repair can unlock up to five pictures at once. Keep
+            // the rest in the bounded reorder window while the decoder wakes.
+            // Ordinary frames never wait and a blocked player cannot stall UDP.
+            if first.missing == 0
+                && self
+                    .last_output
+                    .is_some_and(|at| now.duration_since(at) < DECODE_TURN)
+                && out.video_full()
+            {
                 break;
             }
             self.pop(out, now);
@@ -439,12 +532,14 @@ impl Assembly {
         let late = first.id > self.expected;
         let mut next = if late {
             first.first + GAP
+        } else if first.missing == 0 {
+            self.last_output.unwrap() + DECODE_TURN
         } else {
             first.deadline()
         };
         if late && can_retry && self.requested_frame != Some(self.expected) {
             if now >= first.first + NACK_DELAY {
-                if request(self.expected, &[0]) {
+                if request(self.expected, &LOST_PREFIX) {
                     self.requested_frame = Some(self.expected);
                 } else {
                     next = next.min(now + NACK_DELAY);
@@ -454,6 +549,9 @@ impl Assembly {
             }
         }
         for frame in &mut self.pending {
+            if frame.nack.is_none() || frame.missing == 0 || now >= frame.deadline() {
+                continue;
+            }
             if can_retry && frame.nack.is_some_and(|at| at <= now) {
                 frame.ask(frame.high, now, &mut request);
             }
@@ -494,6 +592,60 @@ mod tests {
         let size = (bytes.len() - 4) as u32;
         bytes[..4].copy_from_slice(&size.to_be_bytes());
         bytes
+    }
+
+    #[test]
+    #[ignore = "release-mode Z1 receiver microbenchmark"]
+    fn measure_z1_assembly() {
+        use std::hint::black_box;
+
+        for size in [16_384, 73_000, 524_288] {
+            // One encoded slice, including 0x01 bytes which are not start codes.
+            let mut data = picture(size);
+            for byte in data[16..].iter_mut().step_by(237) {
+                *byte = 1;
+            }
+            let converted = expected(data.clone());
+            let mut a = Assembly::new(VideoCodec::H264);
+            let mut out = Frames::default();
+            let now = Instant::now();
+            let frames = 256 * 1024 * 1024 / size;
+            let mut run = |verify| {
+                let id = a.expected;
+                for (i, chunk) in data.chunks(PART).enumerate() {
+                    let kind = if i + 1 == size.div_ceil(PART) {
+                        z1::LAST
+                    } else {
+                        z1::VIDEO
+                    };
+                    assert!(a.push(
+                        kind,
+                        part(id, i as u16, size),
+                        black_box(chunk),
+                        now,
+                        &mut out
+                    ));
+                }
+                // Model the empty Vec returned by the player after decoding.
+                a.unit.bytes = out.frames.pop().unwrap();
+                if verify {
+                    assert_eq!(a.unit.bytes, converted);
+                }
+                black_box(&a.unit.bytes);
+                a.unit.bytes.clear();
+            };
+            for _ in 0..64 {
+                run(true);
+            }
+            let start = Instant::now();
+            for _ in 0..frames {
+                run(false);
+            }
+            let ns = start.elapsed().as_nanos() / frames as u128;
+            assert_eq!(a.delivered as usize, frames + 64);
+            assert_eq!(out.lost, 0);
+            println!("Z1 {} bytes: {ns} ns per picture", converted.len());
+        }
     }
 
     #[test]
@@ -593,6 +745,138 @@ mod tests {
         ));
         assert_eq!(out.frames, [expected(bytes)]);
         assert_eq!(out.lost, 0);
+    }
+
+    #[test]
+    fn a_repair_burst_waits_only_for_a_full_player() {
+        let now = Instant::now();
+        let mut a = Assembly::new(VideoCodec::H264);
+        let mut out = Frames::default();
+        out.capacity = Some(2);
+        for id in 2..=4 {
+            assert!(a.push(z1::LAST, part(id, 0, DELTA.len()), DELTA, now, &mut out));
+        }
+        assert!(a.push(z1::RESEND, part(1, 0, IDR.len()), IDR, now, &mut out));
+        assert_eq!(a.delivered, 2);
+        assert_eq!(
+            a.poll(now, &mut out, false, |_, _| unreachable!()),
+            Some(now + DECODE_TURN)
+        );
+        out.frames.remove(0);
+        a.poll(now, &mut out, false, |_, _| unreachable!());
+        assert_eq!(a.delivered, 3);
+        // A permanently stalled consumer cannot block the network.
+        a.poll(now + DECODE_TURN, &mut out, false, |_, _| unreachable!());
+        assert_eq!(a.delivered, 4);
+    }
+
+    #[test]
+    fn decoder_backpressure_does_not_reopen_expired_holes() {
+        for partial in [false, true] {
+            let now = Instant::now();
+            let mut out = Frames::default();
+            out.capacity = Some(2);
+            let mut a = Assembly::new(VideoCodec::H264);
+            for id in [2, 3, 5] {
+                a.push(z1::LAST, part(id, 0, DELTA.len()), DELTA, now, &mut out);
+            }
+            let data = picture(PART + 1);
+            if partial {
+                a.push(
+                    z1::VIDEO,
+                    part(4, 0, data.len()),
+                    &data[..PART],
+                    now,
+                    &mut out,
+                );
+            }
+            let reply = now + GAP - DECODE_TURN / 2;
+            a.push(z1::RESEND, part(1, 0, IDR.len()), IDR, reply, &mut out);
+            assert_eq!(a.delivered, 2);
+            let late = now + GAP;
+            for kind in [z1::LAST, z1::RESEND] {
+                assert!(!a.push(kind, part(4, 1, data.len()), &data[PART..], late, &mut out));
+            }
+            a.poll(late, &mut out, true, |_, _| unreachable!());
+            out.frames.clear();
+            a.poll(late + DECODE_TURN, &mut out, true, |_, _| unreachable!());
+            assert_eq!(out.lost, 1);
+            assert_eq!(a.delivered, 3);
+        }
+    }
+
+    #[test]
+    fn conversion_reuses_only_exact_four_byte_prefixes_and_rejects_invalid_slices() {
+        let mut a = Assembly::new(VideoCodec::H264);
+        let mut bytes = picture(2 * PART);
+        let original = bytes.as_ptr();
+        assert!(a.convert(&mut bytes));
+        assert_eq!(a.unit.bytes.as_ptr(), original);
+        assert_eq!(a.unit.bytes, expected(picture(2 * PART)));
+        assert!(a.convert(&mut IDR[1..].to_vec()));
+        assert_eq!(a.unit.bytes, expected(IDR.to_vec()));
+        assert!(!a.convert(&mut vec![0, 0, 0, 1, 0x85]));
+        assert!(!a.convert(&mut vec![0, 0, 0, 1]));
+    }
+
+    #[test]
+    fn missing_two_part_picture_needs_only_one_repair_trip() {
+        let start = Instant::now();
+        let mut out = Frames::default();
+        let mut a = Assembly::new(VideoCodec::H264);
+        let bytes = picture(PART + 13);
+        assert!(a.push(z1::LAST, part(2, 0, DELTA.len()), DELTA, start, &mut out));
+        a.poll(start, &mut out, true, |_, _| unreachable!());
+        a.poll(start + NACK_DELAY, &mut out, true, |frame, parts| {
+            assert_eq!(frame, 1);
+            assert_eq!(parts, [0, 1]);
+            true
+        });
+        let reply = start + Duration::from_millis(11);
+        assert!(a.push(
+            z1::RESEND,
+            part(1, 1, bytes.len()),
+            &bytes[PART..],
+            reply,
+            &mut out
+        ));
+        a.poll(reply + NACK_DELAY, &mut out, true, |_, _| unreachable!());
+        assert!(a.push(
+            z1::RESEND,
+            part(1, 0, bytes.len()),
+            &bytes[..PART],
+            reply + NACK_DELAY * 2,
+            &mut out
+        ));
+        assert_eq!(out.frames, [expected(bytes), expected(DELTA.to_vec())]);
+        assert_eq!(out.lost, 0);
+    }
+
+    #[test]
+    fn missing_picture_asks_for_only_the_remaining_parts_after_a_reply() {
+        let now = Instant::now();
+        let mut out = Frames::default();
+        let mut a = Assembly::new(VideoCodec::H264);
+        let bytes = picture(PART * 3);
+        a.push(z1::LAST, part(2, 0, DELTA.len()), DELTA, now, &mut out);
+        a.poll(now + NACK_DELAY, &mut out, true, |_, _| false);
+        a.poll(now + NACK_DELAY * 2, &mut out, true, |_, indices| {
+            indices == [0, 1]
+        });
+        a.push(
+            z1::RESEND,
+            part(1, 0, bytes.len()),
+            &bytes[..PART],
+            now + NACK_DELAY * 3,
+            &mut out,
+        );
+        let mut next = Vec::new();
+        a.poll(now + NACK_DELAY * 5, &mut out, true, |_, parts| {
+            next.extend_from_slice(parts);
+            true
+        });
+        assert_eq!(next, [1, 2]);
+        a.poll(now + NACK_DELAY * 6, &mut out, true, |_, _| unreachable!());
     }
 
     #[test]

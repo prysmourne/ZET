@@ -19,6 +19,10 @@ use tokio::{net::UdpSocket, sync::mpsc, time};
 use uuid::Uuid;
 pub(crate) use wire::*;
 
+// Sender and receiver must agree when a delivery sample is for draining
+// the queue only. It must never be treated as evidence of spare capacity.
+pub(crate) const QUEUE_GROWTH_US: i64 = 5_000;
+
 pub(crate) struct KeyPair {
     pub public: [u8; 32],
     private: agreement::EphemeralPrivateKey,

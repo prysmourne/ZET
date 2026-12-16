@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 group = parser.add_mutually_exclusive_group()
 parser.add_argument("--udp-video", action="store_true", help="negotiate the native Z1 media path with synthetic footage")
-group.add_argument("--profile", choices=("steady","recovery","congested","limited","repair","transition","tail","audio","blocked","cut","video-cut"), help="shape the loopback UDP media path")
+group.add_argument("--profile", choices=("steady","fast","edge","pair","recovery","congested","limited","repair","transition","tail","audio","blocked","cut","video-cut"), help="shape the loopback UDP media path")
 group.add_argument("--client-042", type=Path, help="also usable with the archived 0.4.2 QA client binary")
 group.add_argument("--two-streams", action="store_true", help="pair two local synthetic hosts, record both streams, then disconnect them independently")
 parser.add_argument("--output", type=Path, required=True)
@@ -45,6 +45,8 @@ if args.udp_video and (not (args.synthetic_motion or args.synthetic or args.two_
     parser.error("--udp-video requires a current synthetic fixture")
 if args.profile in ("blocked", "cut", "video-cut") and not args.udp_video:
     parser.error("The fallback profiles require --udp-video")
+if args.profile == "pair" and not args.udp_video:
+    parser.error("The pair profile requires --udp-video")
 if args.profile == "audio" and not args.audio:
     parser.error("The audio loss profile requires --audio")
 if not 30 <= args.fps <= 240:
@@ -197,6 +199,8 @@ with tempfile.TemporaryDirectory(prefix="nuvion-scene-") as tmp, ExitStack() as 
             raise SystemExit("Recovery profile did not reach all five drops")
         if args.profile == "tail" and result["link"]["injectedDrops"] != 10:
             raise SystemExit("Tail profile did not reach all ten marker drops")
+        if args.profile == "pair" and result["link"]["injectedDrops"] != 30:
+            raise SystemExit("Pair profile requires at least 15 pictures with two or more packets")
         if args.profile == "repair" and result["link"]["injectedDrops"] != 13:
             raise SystemExit("Repair profile did not reach all thirteen drops")
         if args.profile == "repair" and not args.no_video_repair:

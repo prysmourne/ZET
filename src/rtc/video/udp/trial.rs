@@ -9,6 +9,9 @@ use std::{
 struct Trial {
     z1: bool,
     start: Option<Instant>,
+    first_picture: Option<Duration>,
+    first_present_ms: Option<f64>,
+    startup: Vec<f64>,
     pending: HashMap<u32, (Instant, Instant)>,
     presenting: HashMap<u32, (Instant, Instant)>,
     capture_to_present: Vec<f64>,
@@ -19,12 +22,16 @@ struct Trial {
 }
 
 static TRIAL: OnceLock<Mutex<Trial>> = OnceLock::new();
+const WARMUP: Duration = Duration::from_secs(4);
 
 pub(crate) fn setup() -> Result<(), String> {
     TRIAL
         .set(Mutex::new(Trial {
             z1: false,
             start: None,
+            first_picture: None,
+            first_present_ms: None,
+            startup: Vec::new(),
             pending: HashMap::new(),
             presenting: HashMap::new(),
             capture_to_present: Vec::new(),
@@ -39,10 +46,8 @@ pub(crate) fn setup() -> Result<(), String> {
 pub(crate) fn encoded(stamp: u32, captured: Instant, at: Option<Instant>) {
     if let (Some(trial), Some(at)) = (TRIAL.get(), at) {
         let mut trial = trial.lock().unwrap();
-        let start = *trial.start.get_or_insert(at);
-        if at.saturating_duration_since(start) >= Duration::from_secs(4) {
-            trial.pending.insert(stamp, (captured, at));
-        }
+        trial.start.get_or_insert(at);
+        trial.pending.insert(stamp, (captured, at));
     }
 }
 
@@ -51,11 +56,19 @@ pub(crate) fn assembled(stamp: u32, z1: bool) {
         let now = Instant::now();
         let mut trial = trial.lock().unwrap();
         trial.z1 = z1;
-        if let Some((captured, at)) = trial.pending.remove(&stamp) {
-            trial.presenting.insert(stamp, (captured, now));
-            trial
-                .samples
-                .push(now.duration_since(at).as_secs_f64() * 1000.);
+        if let Some((captured, at)) = trial.pending.remove(&stamp)
+            && let Some(start) = trial.start
+        {
+            // Count a missing initial IDR in time to first picture, but keep
+            // warmup out of the steady-state network and display percentiles.
+            trial.first_picture.get_or_insert(now.duration_since(start));
+            let ms = now.duration_since(at).as_secs_f64() * 1000.;
+            if at.saturating_duration_since(start) < WARMUP {
+                trial.startup.push(ms);
+            } else {
+                trial.presenting.insert(stamp, (captured, now));
+                trial.samples.push(ms);
+            }
         }
     }
 }
@@ -68,9 +81,17 @@ extern "C" fn zet_qa_presented(stamp: u32, callback_age: f64) {
     let now = Instant::now();
     if let Some(trial) = TRIAL.get()
         && let Ok(mut trial) = trial.lock()
-        && let Some((captured, assembled)) = trial.presenting.remove(&stamp)
     {
         let until = |t| (now.saturating_duration_since(t).as_secs_f64() - callback_age) * 1000.;
+        if trial.first_present_ms.is_none()
+            && let Some(start) = trial.start
+            && until(start) >= 0.
+        {
+            trial.first_present_ms = Some(until(start));
+        }
+        let Some((captured, assembled)) = trial.presenting.remove(&stamp) else {
+            return;
+        };
         let tail = until(assembled);
         if tail >= 0. {
             trial.capture_to_present.push(until(captured));
@@ -84,7 +105,7 @@ pub(crate) fn audio_captured(stamp: u32, at: Instant) {
         let mut trial = trial.lock().unwrap();
         if trial
             .start
-            .is_some_and(|start| at.saturating_duration_since(start) >= Duration::from_secs(4))
+            .is_some_and(|start| at.saturating_duration_since(start) >= WARMUP)
         {
             trial.audio_pending.insert(stamp, at);
         }
@@ -114,12 +135,24 @@ pub(crate) fn report() -> Result<Value, String> {
     if trial.samples.is_empty() {
         return Err("Missing synthetic transport measurements".into());
     }
+    let start = trial.start.unwrap();
+    let pending = trial
+        .pending
+        .values()
+        .filter(|(_, at)| at.saturating_duration_since(start) >= WARMUP)
+        .count();
     let mut result = json!({
         "path": if trial.z1 {"Z1"} else {"WebRTC"},
         "frames": trial.samples.len(),
-        "unmatchedAtShutdown": trial.pending.len(),
+        "firstEncodeToFirstPictureMs": trial.first_picture.unwrap().as_secs_f64() * 1000.,
+        "firstEncodeToPresentMs": trial.first_present_ms,
+        "unmatchedAtShutdown": pending,
         "encodedToAssembledMs": distribution(&mut trial.samples),
     });
+    if !trial.startup.is_empty() {
+        result["startupFrames"] = json!(trial.startup.len());
+        result["startupEncodedToAssembledMs"] = distribution(&mut trial.startup);
+    }
     if !trial.capture_to_present.is_empty() {
         result["presentedOriginals"] = json!(trial.capture_to_present.len());
         result["captureToPresentMs"] = distribution(&mut trial.capture_to_present);

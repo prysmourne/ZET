@@ -539,6 +539,16 @@ struct Hooks {
 }
 
 impl Events for Hooks {
+    #[cfg(target_os = "macos")]
+    fn prepare_decoder(&self, parameters: Vec<u8>) {
+        if let Some(player) = self.player.upgrade() {
+            player.prepare_decoder(parameters);
+        }
+    }
+
+    fn video_full(&self) -> bool {
+        self.player.upgrade().is_some_and(|p| p.video_full())
+    }
     fn frame(&self, bytes: &mut Vec<u8>, timestamp: u32) -> bool {
         self.player
             .upgrade()

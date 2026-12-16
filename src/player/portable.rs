@@ -188,6 +188,9 @@ impl Player {
         })
     }
 
+    pub fn video_full(&self) -> bool {
+        self.outgoing.0.lock().unwrap().video.full()
+    }
     pub fn submit(&self, bytes: &mut Vec<u8>, stamp: u32) -> bool {
         let (state, changed) = &*self.outgoing;
         let recover = state.lock().unwrap().video.enqueue(stamp, bytes);

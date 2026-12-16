@@ -50,6 +50,8 @@ bool nuv_player_supports_frame_generation(void);
 void nuv_player_set_frame_generation(void *player, bool enabled);
 void nuv_player_set_metalfx(void *player, bool enabled);
 void nuv_player_set_vsync(void *player, bool enabled);
+// Optional complete parameter sets. Call on the same thread as submit.
+void nuv_player_prepare(void *player, const uint8_t *bytes, size_t size);
 // Supply complete, ordered AVC or HEVC access units with four-byte big-endian NAL lengths.
 // The serial producer retains the bytes through this call.
 // 0 accepted, 1 needs a random-access picture, -1 fatal error.

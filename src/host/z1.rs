@@ -1,6 +1,7 @@
 //! Direct encrypted media. Only the short return path passes through the
 //! fixed-port dispatcher. A slow picture never queues input, sound or a retry.
 use super::{
+    bitrate::QueueDelay,
     media::FeedbackSample,
     transport::{CompletedFrame, InputSink, Message, Pacer, SentFrame},
 };
@@ -9,14 +10,14 @@ use crate::{
     direct_media::batch,
     rtc::motion,
     video_repair::Protection,
-    z1::{self, Link, MTU, PART, Part},
+    z1::{self, Link, MTU, PART, Part, QUEUE_GROWTH_US},
 };
 use std::{
     collections::VecDeque,
     io,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -113,32 +114,139 @@ impl Health {
     }
 }
 
+// This clock operates on individual Z1 reports, before they are accumulated
+// for the encoder. A first IDR can span many reports and even a rate cut.
+#[derive(Default)]
+struct PacketClock {
+    base: u32,
+    floor: Option<(Instant, u32)>,
+    clear_rtt: Option<Instant>,
+    previous: Option<(Instant, u32)>,
+    burst: Option<(Instant, u32)>,
+}
+
+impl PacketClock {
+    const FRESH: Duration = Duration::from_millis(100);
+
+    fn reset(&mut self) {
+        self.previous = None;
+        self.burst = None;
+    }
+
+    fn pong(&mut self, now: Instant, rtt_us: u32) {
+        let floor = self
+            .floor
+            .filter(|&(at, low)| now.duration_since(at) < Duration::from_secs(30) && low < rtt_us)
+            .unwrap_or((now, rtt_us));
+        self.floor = Some(floor);
+        if rtt_us - floor.1 <= QUEUE_GROWTH_US as u32 {
+            self.clear_rtt = Some(now);
+        } else {
+            self.clear_rtt = None;
+            self.reset();
+        }
+    }
+
+    fn report(&mut self, now: Instant, growth: i32, lost: u32, rate: u32) {
+        if lost != 0 || growth == i32::MIN || i64::from(growth) > QUEUE_GROWTH_US {
+            self.reset();
+        } else if rate != 0 {
+            // A report without a measurable packet train cannot renew evidence.
+            self.burst = self
+                .previous
+                .filter(|&(at, _)| now.duration_since(at) < Self::FRESH)
+                .map(|(at, previous)| (at, QueueDelay::burst_budget(rate, previous)));
+            self.previous = Some((now, rate));
+        }
+    }
+
+    fn capacity(&self, now: Instant) -> u32 {
+        if let Some((oldest, burst)) = self.burst
+            && now.duration_since(oldest) < Self::FRESH
+            && self
+                .clear_rtt
+                .is_some_and(|at| now.duration_since(at) < 2 * HEARTBEAT)
+        {
+            burst
+        } else {
+            0
+        }
+    }
+
+    fn rate(&self, now: Instant) -> u32 {
+        // The pacer adds 25% for wire overhead. Apply it only once.
+        // Cap acceleration even for coalesced reads. The byte credit
+        // is bounded independently by Pacer::at_rate.
+        (self.capacity(now) / 5 * 4).clamp(self.base, self.base.saturating_mul(6))
+    }
+}
+
 #[derive(Default)]
 struct Reports {
+    clock: PacketClock,
     sample: FeedbackSample,
     rtt_us: u32,
+    last_pong: Option<Instant>,
+    forward_us: i64,
+    rising: bool,
     received: u64,
     lost: u64,
 }
 
 impl Reports {
-    fn add(&mut self, data: &[u8]) {
+    fn pong(&mut self, now: Instant, rtt_us: u32) {
+        self.clock.pong(now, rtt_us);
+        // A small overload may add only 1 ms per 25 ms report. Require
+        // two consecutive heartbeats with both rising forward delay and
+        // rising RTT. A slow return path alone must not reduce quality.
+        let growth = std::mem::take(&mut self.forward_us);
+        let rising = self
+            .last_pong
+            .replace(now)
+            .is_some_and(|at| now.duration_since(at) < 2 * HEARTBEAT)
+            && rtt_us > self.rtt_us.saturating_add(1_000)
+            && growth > 1_000;
+        if rising
+            && self.rising
+            && self
+                .clock
+                .floor
+                .is_some_and(|(_, low)| rtt_us - low > 15_000)
+        {
+            self.sample.sustained_delay = true;
+        }
+        self.rising = rising;
+        self.rtt_us = rtt_us;
+    }
+
+    fn add(&mut self, data: &[u8], now: Instant) -> bool {
         let Ok(raw) = <&[u8; 16]>::try_from(data) else {
-            return;
+            return false;
         };
         let received = u32::from_be_bytes(raw[..4].try_into().unwrap());
         let lost = u32::from_be_bytes(raw[4..8].try_into().unwrap());
+        if received == 0 && lost == 0 {
+            return false;
+        }
         let growth = i32::from_be_bytes(raw[8..12].try_into().unwrap());
         let rate = u32::from_be_bytes(raw[12..].try_into().unwrap());
+        self.clock.report(now, growth, lost, rate);
         let sample = &mut self.sample;
         sample.received = sample.received.saturating_add(received);
         sample.lost = sample.lost.saturating_add(lost);
         if growth != i32::MIN {
             sample.growth_us = Some(sample.growth_us.unwrap_or(0) + i64::from(growth));
+            // Opposite changes in one merged sample can cancel. Preserve
+            // the peak so a drain-only rate never promotes a burst.
+            sample.peak_growth_us = sample.peak_growth_us.max(growth);
+            self.forward_us += i64::from(growth);
         }
         sample.delivery_bps = rate;
         self.received += u64::from(received);
         self.lost += u64::from(lost);
+        // Let two early rising reports reach the controller individually
+        // instead of waiting up to another 25 ms and merging them.
+        i64::from(growth) > QUEUE_GROWTH_US
     }
 }
 
@@ -312,7 +420,6 @@ impl Repair {
 pub(super) struct Sender {
     pub link: Arc<Link>,
     pub pressure: Arc<Notify>,
-    pub in_flight_rate: Arc<AtomicU32>,
     reports: Arc<Mutex<Reports>>,
     history: Arc<Mutex<History>>,
     repair: Arc<Mutex<Repair>>,
@@ -372,7 +479,7 @@ impl Sender {
                                 let frame = u32::from_be_bytes(data[4..].try_into().unwrap());
                                 let now = Instant::now();
                                 if health.reply(now, token, frame) {
-                                    feedback.lock().unwrap().rtt_us = health.rtt_us;
+                                    feedback.lock().unwrap().pong(now, health.rtt_us);
                                     let at = health.sent[token as usize % PROBES];
                                     let mut recent = recent.lock().unwrap();
                                     if let Some(end) = recent.idle_end(now, at, health.confirmed)
@@ -383,15 +490,20 @@ impl Sender {
                                 }
                             }
                             z1::FEEDBACK => {
+                                let now = Instant::now();
                                 if data.len() == 16 && data[..4] != [0;4] {
-                                    health.last_packet = Instant::now();
+                                    health.last_packet = now;
                                 }
-                                feedback.lock().unwrap().add(data);
+                                if feedback.lock().unwrap().add(data, now) {
+                                    wake.notify_one();
+                                }
                             }
                             z1::PRESSURE if data.len() == 4 => {
                                 let rate = u32::from_be_bytes(data.try_into().unwrap());
                                 if rate != 0 {
-                                    feedback.lock().unwrap().sample.pressure_bps = Some(rate);
+                                    let mut reports = feedback.lock().unwrap();
+                                    reports.clock.reset();
+                                    reports.sample.pressure_bps = Some(rate);
                                     wake.notify_one();
                                 }
                             }
@@ -408,7 +520,6 @@ impl Sender {
             reports,
             history,
             pressure,
-            in_flight_rate: Arc::new(AtomicU32::new(0)),
             worker,
             origin: Instant::now(),
             codec,
@@ -427,6 +538,10 @@ impl Sender {
         (us > 0).then(|| f64::from(us) / 1000.)
     }
 
+    pub fn capacity(&self, now: Instant) -> u32 {
+        self.reports.lock().unwrap().clock.capacity(now)
+    }
+
     pub fn take_feedback(&self) -> FeedbackSample {
         std::mem::take(&mut self.reports.lock().unwrap().sample)
     }
@@ -436,6 +551,16 @@ impl Sender {
         let delivered = std::mem::take(&mut reports.received);
         let lost = std::mem::take(&mut reports.lost);
         (delivered + lost != 0).then(|| lost as f64 / (delivered + lost) as f64)
+    }
+
+    pub fn limit_in_flight(&self, bps: u32) {
+        {
+            let mut reports = self.reports.lock().unwrap();
+            reports.clock.base = reports.clock.base.min(bps);
+            reports.clock.reset();
+        }
+        let mut recent = self.history.lock().unwrap();
+        recent.retries.rate = recent.retries.rate.min(bps / 20);
     }
 
     pub fn set_rate(&self, bps: u32) {
@@ -513,8 +638,8 @@ impl Sender {
         );
         // The stream loop owns the single outstanding write. A rate cut
         // while it is paced must apply before the next burst, even on an IDR.
-        let in_flight_rate = self.in_flight_rate.clone();
-        in_flight_rate.store(bps, Ordering::Relaxed);
+        let reports = self.reports.clone();
+        reports.lock().unwrap().clock.base = bps;
         let mut pacer = pacer;
         {
             let mut recent = history.lock().unwrap();
@@ -535,7 +660,7 @@ impl Sender {
                 repair,
                 origin,
                 pacer,
-                in_flight_rate,
+                reports,
                 bps,
                 mode,
                 wait: Duration::ZERO,
@@ -581,7 +706,7 @@ struct Write {
     repair: Arc<Mutex<Repair>>,
     origin: Instant,
     pacer: Pacer,
-    in_flight_rate: Arc<AtomicU32>,
+    reports: Arc<Mutex<Reports>>,
     bps: u32,
     mode: Protection,
     wait: Duration,
@@ -597,44 +722,48 @@ impl Write {
         let mut index = 0;
         let mut hinted = false;
         let mut next_train = Instant::now();
-        // Fit a group in one reorder window at the actual wire clock.
+        // Size repair groups at the base rate, before any acceleration.
         // Balance the groups so the final few packets do not need another
         // full pair of parity packets just to cover a tiny tail.
         let limit = (u64::from(self.bps) * 5 / 4 * 16 / (8_000 * (MTU as u64 + 48))) as usize;
         let groups = count.div_ceil(limit.clamp(2, 16));
         let span = count.div_ceil(groups.max(1));
         while index < count {
-            let deadline = self.pacer.deadline();
-            let mut start = Instant::now();
-            if deadline > start {
-                time::sleep_until(deadline.into()).await;
-                let awake = Instant::now();
-                self.wait += awake - start;
-                start = awake;
-            }
+            let start = Instant::now();
             if !self.link.active() {
                 return Err(io::Error::other("Z1 link closed"));
             }
-            let limit = self.in_flight_rate.load(Ordering::Relaxed);
-            if limit < self.bps {
-                self.bps = limit;
-                self.pacer.cancel_burst();
+            let (base, rate) = {
+                let reports = self.reports.lock().unwrap();
+                (reports.clock.base, reports.clock.rate(start))
+            };
+            let pace = self.pacer.at_rate(base, rate);
+            let deadline = pace.deadline();
+            if deadline > start {
+                time::sleep_until(deadline.into()).await;
+                self.wait += start.elapsed();
+                continue;
             }
-            let mut allowance = self.pacer.allowance(start, self.bps);
+            let mut allowance = pace.allowance(start, rate);
             // After a cut, an evenly paced run of single packets hides any
             // increase in capacity. Group four real packets (three measured
             // intervals) at most once per 20 ms within a large picture.
             // Their full wire charge must fit 10 ms of the packet clock.
             const TRAIN: usize = 4 * (MTU + 48);
             let probe = start >= next_train && count - index >= 4;
-            let pair = probe && self.bps < (TRAIN * 8 * 100 * 4 / 5) as u32;
-            if pair {
+            // Account for up to two interleaved parity lanes. Without
+            // protected probes the sender could spend the entire recovery
+            // interval emitting singles, blind to a reopened route.
+            let train_cost = if self.mode == Protection::Off {
+                TRAIN
+            } else {
+                TRAIN + 2 * (MTU + 48)
+            };
+            let pair = probe && rate < (train_cost * 8 * 100 * 4 / 5) as u32;
+            if probe {
                 // A full train cannot fit at the bottom of the rate ladder.
                 // Two adjacent originals expose spare bandwidth without padding.
-                allowance = allowance.max(2 * (MTU + 48));
-                next_train = start + HEARTBEAT;
-            } else if probe && self.mode == Protection::Off {
-                allowance = allowance.max(TRAIN);
+                allowance = allowance.max(if pair { TRAIN / 2 } else { TRAIN });
                 next_train = start + Duration::from_millis(20);
             }
             let mut bytes = 0;
@@ -645,7 +774,7 @@ impl Write {
                     sent_us: self.origin.elapsed().as_micros() as u32,
                     // Below this clock, serializing a data/repair pair can
                     // consume most of a 16 ms recovery window.
-                    group: if (self.bps < 1_600_000 && index + 1 < count) || (pair && bytes == 0) {
+                    group: if (rate < 1_600_000 && index + 1 < count) || (pair && bytes == 0) {
                         z1::PACED_CONTINUATION
                     } else if count - index <= 3
                         && bytes + (count - index - 1) * (MTU + 48) < allowance
@@ -736,7 +865,7 @@ impl Write {
                 }
             }
             self.work += start.elapsed();
-            self.pacer.charge(start, self.bps, bytes);
+            self.pacer.charge(start, rate, bytes);
         }
         self.link.batching.store(batching, Ordering::Relaxed);
         Ok(())
@@ -792,6 +921,106 @@ impl Write {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gradual_delay_requires_correlated_forward_and_round_trip_growth() {
+        let t = Instant::now();
+        let mut data = [0; 16];
+        data[..4].copy_from_slice(&12_u32.to_be_bytes());
+        for (growth, at, rtt, expected) in [
+            (1_200_i32, 2, 26_000, true),
+            (0, 2, 26_000, false),
+            (1_200, 2, 23_000, false),
+            (1_200, 2, 13_000, false),
+            (1_200, 4, 26_000, false),
+        ] {
+            let mut reports = Reports::default();
+            reports.pong(t, 10_000);
+            data[8..12].copy_from_slice(&growth.to_be_bytes());
+            for (i, us) in [(1, 23_000), (at, rtt)] {
+                let now = t + HEARTBEAT * i;
+                for _ in 0..2 {
+                    reports.add(&data, now);
+                    assert!(!std::mem::take(&mut reports.sample).sustained_delay);
+                }
+                reports.pong(now, us);
+            }
+            assert_eq!(reports.sample.sustained_delay, expected);
+        }
+    }
+
+    #[test]
+    fn a_drain_measurement_cannot_raise_capacity_when_reports_merge() {
+        let t = Instant::now();
+        let mut data = [0; 16];
+        data[..4].copy_from_slice(&12_u32.to_be_bytes());
+        data[12..].copy_from_slice(&80_000_000_u32.to_be_bytes());
+        for changes in [
+            [0_i32, -8_600, 8_600],
+            [0, 8_600, -8_600],
+            [-8_600, 8_600, 0],
+        ] {
+            let mut reports = Reports::default();
+            let mut queue = QueueDelay::default();
+            data[8..12].fill(0);
+            reports.add(&data, t);
+            queue.timing(t, &std::mem::take(&mut reports.sample), 8_000_000);
+            for growth in changes {
+                data[8..12].copy_from_slice(&growth.to_be_bytes());
+                assert_eq!(reports.add(&data, t), growth > 5_000);
+            }
+            assert_eq!(reports.sample.growth_us, Some(0));
+            assert_eq!(queue.timing(t, &reports.sample, 8_000_000), None);
+            assert_eq!(queue.burst_rate(t), 0);
+            assert!(!queue.clean_interval());
+        }
+    }
+
+    #[test]
+    fn packet_clock_uses_two_clean_trains_and_recent_media_rtt() {
+        let t = Instant::now();
+        let mut clock = PacketClock {
+            base: 8_000_000,
+            ..Default::default()
+        };
+        clock.pong(t, 8_000);
+        clock.report(t, 0, 0, 20_000_000);
+        assert_eq!(clock.rate(t), clock.base);
+        let now = t + Duration::from_millis(10);
+        clock.report(now, 0, 0, 100_000_000);
+        assert_eq!(clock.rate(now), 12_800_000);
+        assert_eq!(clock.capacity(now), 16_000_000);
+        clock.report(now + HEARTBEAT, 0, 0, 0);
+        assert_eq!(clock.rate(t + PacketClock::FRESH), clock.base);
+        assert_eq!(clock.capacity(t + PacketClock::FRESH), 0);
+        assert_eq!(clock.rate(now + PacketClock::FRESH), clock.base);
+        clock.report(now + PacketClock::FRESH, 0, 0, 100_000_000);
+        clock.report(t + 2 * HEARTBEAT, 0, 0, 100_000_000);
+        assert_eq!(clock.rate(t + 2 * HEARTBEAT), clock.base);
+        clock.pong(t + 2 * HEARTBEAT, 8_100);
+        assert_eq!(clock.rate(t + 2 * HEARTBEAT), 6 * clock.base);
+        clock.pong(t + 3 * HEARTBEAT, 19_000);
+        assert_eq!(clock.rate(t + 3 * HEARTBEAT), clock.base);
+    }
+
+    #[test]
+    fn loss_or_delay_revokes_acceleration_in_the_middle_of_a_picture() {
+        let t = Instant::now();
+        for (growth, lost) in [(0, 1), (6_000, 0), (i32::MIN, 0)] {
+            let mut clock = PacketClock {
+                base: 8_000_000,
+                ..Default::default()
+            };
+            clock.pong(t, 8_000);
+            clock.report(t, 0, 0, 100_000_000);
+            clock.report(t, 0, 0, 100_000_000);
+            assert!(clock.rate(t) > clock.base);
+            clock.report(t, growth, lost, 100_000_000);
+            assert_eq!(clock.rate(t), clock.base);
+            clock.report(t, 0, 0, 100_000_000);
+            assert_eq!(clock.rate(t), clock.base);
+        }
+    }
 
     #[test]
     fn parity_covers_the_group_even_when_only_one_lane_fits() {

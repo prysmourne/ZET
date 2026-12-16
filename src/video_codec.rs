@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_HEVC};
 
+// Both the assembler and player recycle one ordinary frame allocation.
+// Do not retain the peak size of a large keyframe between pictures.
+pub(crate) const MAX_SPARE: usize = 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum VideoCodec {

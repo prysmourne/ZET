@@ -1,11 +1,10 @@
 use super::media::FeedbackSample;
-use crate::{audio, video_repair::Protection};
+use crate::{audio, video_repair::Protection, z1::QUEUE_GROWTH_US};
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 pub(crate) const BITRATE_PRESETS: &[u8] = &[1, 2, 4, 8, 12, 16, 25, 35, 50, 75, 100];
-const QUEUE_GROWTH_US: i64 = 5_000;
 const AUTO_FLOOR: u32 = 1_000_000;
 const AUTO_PROBE: Duration = Duration::from_secs(4);
 
@@ -99,11 +98,22 @@ impl QueueDelay {
         }
     }
 
+    pub fn burst_budget(current: u32, previous: u32) -> u32 {
+        current.min(previous) / 5 * 4
+    }
+
     pub fn timing(&mut self, now: Instant, sample: &FeedbackSample, budget: u32) -> Option<u32> {
         if let Some(rate) = sample.pressure_bps {
             self.pressure = Some((now, rate));
         }
-        if sample.received == 0 && sample.lost == 0 {
+        if sample.pressure_bps.is_some() || sample.sustained_delay {
+            // An urgent Z1 alert can precede the regular packet counts.
+            // Invalidate pre-alert estimates even if this sample is empty.
+            self.delivery_bps = 0;
+            self.burst_bps = 0;
+            self.peak_burst_bps = 0;
+        }
+        if sample.received == 0 && sample.lost == 0 && !sample.sustained_delay {
             return None;
         }
         let fresh = self
@@ -113,12 +123,20 @@ impl QueueDelay {
         if let Some(growth) = sample.growth_us {
             let peak = self.peak_growth_us.get_or_insert(growth);
             *peak = (*peak).max(growth);
+            if sample.peak_growth_us > 0 {
+                *peak = (*peak).max(i64::from(sample.peak_growth_us));
+            }
         }
-        let growing = sample.growth_us.is_some_and(|us| us > QUEUE_GROWTH_US);
-        let clean = sample.lost == 0 && sample.growth_us.is_some() && !growing;
+        let growing =
+            sample.sustained_delay || sample.growth_us.is_some_and(|us| us > QUEUE_GROWTH_US);
+        let clean = sample.lost == 0
+            && sample.pressure_bps.is_none()
+            && i64::from(sample.peak_growth_us) <= QUEUE_GROWTH_US
+            && sample.growth_us.is_some()
+            && !growing;
         let delivery = if clean { sample.delivery_bps } else { 0 };
         self.burst_bps = if fresh {
-            delivery.min(self.delivery_bps) / 5 * 4
+            Self::burst_budget(delivery, self.delivery_bps)
         } else {
             0
         };
@@ -126,7 +144,7 @@ impl QueueDelay {
         self.delivery_bps = delivery;
         // A single jump can be reordering or a scheduling hiccup. Two
         // consecutive rising intervals signal a queue before loss begins.
-        let sustained = fresh && growing && self.growing;
+        let sustained = sample.sustained_delay || (fresh && growing && self.growing);
         self.growing = growing;
         (sustained && budget > AUTO_FLOOR).then(|| (budget / 10 * 9).max(AUTO_FLOOR))
     }
@@ -139,9 +157,13 @@ impl QueueDelay {
     // next 25 ms report is clean. In that case, keep room for Opus and
     // headers instead of blindly probing 25% above the current allocation.
     // Use the best pair of clean estimates from this sample only.
-    pub fn limit_auto_growth(&self, current: u32, proposed: u32, safe: u32) -> u32 {
+    pub fn limit_growth(&self, current: u32, proposed: u32, safe: u32, recovering: bool) -> u32 {
         if safe != 0 && self.peak_growth_us.is_some_and(|us| us > QUEUE_GROWTH_US) {
             proposed.min(current.max(safe))
+        } else if recovering && safe != 0 && safe < current.saturating_mul(2) {
+            // Undoing a cut in one ordinary 25% probe can fill a slow
+            // queue again. Limit the step while bursts still look narrow.
+            proposed.min(current + current / 16)
         } else {
             proposed
         }
@@ -171,7 +193,15 @@ impl QueueDelay {
             && now.duration_since(at) < Duration::from_secs(2)
             && self.burst_rate(now) < rate.saturating_mul(2)
         {
-            return proposed.min(current.max(rate / 10 * 9));
+            // An alert between the last regular report and this probe
+            // retires the paired burst estimate. Keep the same 20% margin
+            // while delay is growing, even across that boundary.
+            let limit = if self.peak_growth_us.is_some_and(|us| us > QUEUE_GROWTH_US) {
+                rate / 5 * 4
+            } else {
+                rate / 10 * 9
+            };
+            return proposed.min(current.max(limit));
         }
         proposed
     }
@@ -244,12 +274,16 @@ impl QueueDelay {
             total = total.saturating_add(count);
             lost = lost.saturating_add(missing);
         }
-        // One repaired datagram out of a short 20-packet report should
-        // not cut the encoder by 2.5% every time. Combine up to four Z1
-        // reports for isolated losses only, unless a queue is growing.
+        // A 2 Mbit/s stream can send fewer than 40 parts in four reports.
+        // Give an isolated pair up to eight reports to fall below 5%.
+        // A third loss, pressure or growing queue still acts immediately.
         let queued = self.rising != 0 && self.fresh(now);
-        let short =
-            z1 && !queued && !self.growing && lost <= 2 && now - first < Duration::from_millis(75);
+        let short = z1
+            && !queued
+            && !self.growing
+            && lost <= 2
+            && (now - first < Duration::from_millis(75)
+                || (total <= lost * 20 && now - first < Duration::from_millis(200)));
         if total < 20 || short {
             self.sparse_loss = Some((first, total, lost));
             return None;
@@ -426,6 +460,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn late_pressure_still_limits_a_probe_after_retiring_burst_samples() {
+        let start = Instant::now();
+        let mut queue = QueueDelay::default();
+        let current = 31_250_000;
+        let proposed = 39_062_500;
+        for (i, growth) in [240, 150, 7_000, -7_000].into_iter().enumerate() {
+            let sample = FeedbackSample {
+                received: 90,
+                growth_us: Some(growth),
+                delivery_bps: 40_000_000,
+                ..Default::default()
+            };
+            queue.timing(
+                start + Duration::from_millis(i as u64 * 25),
+                &sample,
+                current,
+            );
+        }
+        let now = start + Duration::from_millis(95);
+        let alert = FeedbackSample {
+            pressure_bps: Some(40_000_000),
+            ..Default::default()
+        };
+        queue.timing(now, &alert, current);
+        assert_eq!(queue.burst_rate(now), 0);
+        assert_eq!(queue.peak_burst_bps, 0);
+        assert_eq!(queue.limit_probe(now, current, proposed), 32_000_000);
+        assert_eq!(queue.limit_probe(now, current, 25_000_000), 25_000_000);
+        queue.peak_growth_us = Some(0);
+        assert_eq!(queue.limit_probe(now, current, proposed), 36_000_000);
+    }
+
+    #[test]
     fn loaded_video_bursts_leave_room_for_stereo_without_forcing_a_rate_cut() {
         let start = Instant::now();
         let mut queue = QueueDelay::default();
@@ -443,11 +510,27 @@ mod tests {
             queue.timing(start + Duration::from_millis(i * 25), &sample, current);
         }
         assert_eq!(
-            queue.limit_auto_growth(current, 39_062_500, queue.peak_burst_bps),
+            queue.limit_growth(current, 39_062_500, queue.peak_burst_bps, false),
             32_000_000
         );
         // No measurements from this interval constrain a later probe.
-        assert_eq!(queue.limit_auto_growth(current, 39_062_500, 0), 39_062_500);
+        assert_eq!(
+            queue.limit_growth(current, 39_062_500, 0, false),
+            39_062_500
+        );
+        queue.peak_growth_us = Some(1_000);
+        assert_eq!(
+            queue.limit_growth(4_000_000, 5_000_000, 5_100_000, true),
+            4_250_000
+        );
+        assert_eq!(
+            queue.limit_growth(4_000_000, 5_000_000, 12_000_000, true),
+            5_000_000
+        );
+        assert_eq!(
+            queue.limit_growth(4_000_000, 3_000_000, 4_000_000, true),
+            3_000_000
+        );
     }
 
     #[test]
@@ -486,6 +569,15 @@ mod tests {
     fn a_fresh_bottleneck_limits_probes_but_never_prevents_a_cut() {
         let now = Instant::now();
         let mut queue = QueueDelay::default();
+        let clear = FeedbackSample {
+            received: 25,
+            growth_us: Some(0),
+            delivery_bps: 40_000_000,
+            ..Default::default()
+        };
+        queue.timing(now, &clear, 8_000_000);
+        queue.timing(now, &clear, 8_000_000);
+        assert_eq!(queue.burst_rate(now), 32_000_000);
         queue.timing(
             now,
             &FeedbackSample {
@@ -495,11 +587,23 @@ mod tests {
             8_000_000,
         );
         assert_eq!(queue.limit_probe(now, 4_000_000, 5_000_000), 4_500_000);
+        assert_eq!(queue.peak_burst_bps, 0);
+        queue.timing(now, &clear, 8_000_000);
+        assert_eq!(queue.burst_rate(now), 0);
         assert_eq!(queue.limit_probe(now, 4_000_000, 2_500_000), 2_500_000);
         assert_eq!(
             queue.limit_probe(now + Duration::from_secs(2), 4_000_000, 5_000_000),
             5_000_000
         );
+        queue.timing(now, &clear, AUTO_FLOOR);
+        assert_eq!(queue.peak_burst_bps, 32_000_000);
+        let delay = FeedbackSample {
+            sustained_delay: true,
+            ..Default::default()
+        };
+        assert_eq!(queue.timing(now, &delay, AUTO_FLOOR), None);
+        assert_eq!(queue.peak_burst_bps, 0);
+        assert_eq!(queue.burst_rate(now), 0);
     }
 
     #[test]
@@ -649,6 +753,31 @@ mod tests {
         assert!(q.loss_backoff(next, 8_000_000, 17, 3, true).is_some());
         q.growing = true;
         assert!(q.loss_backoff(next, 8_000_000, 19, 1, true).is_some());
+    }
+
+    #[test]
+    fn sparse_pair_does_not_ratchet_down_a_clear_low_rate_path() {
+        let t = Instant::now();
+        let mut q = QueueDelay::default();
+        for n in 0..10 {
+            let now = t + Duration::from_millis(n * 25);
+            assert_eq!(
+                q.loss_backoff(now, 2_000_000, 5, if n == 0 { 2 } else { 0 }, true),
+                None
+            );
+        }
+        let next = t + Duration::from_secs(1);
+        assert_eq!(q.loss_backoff(next, 2_000_000, 18, 2, true), None);
+        assert!(
+            q.loss_backoff(next + Duration::from_millis(25), 2_000_000, 6, 1, true)
+                .is_some()
+        );
+        assert_eq!(q.loss_backoff(next, 2_000_000, 18, 2, true), None);
+        q.growing = true;
+        assert!(
+            q.loss_backoff(next + Duration::from_millis(25), 2_000_000, 5, 0, true)
+                .is_some()
+        );
     }
 
     #[test]

@@ -1,16 +1,16 @@
 //! Codec configuration and reference continuity while a decoder is blocked.
-use crate::video_codec::VideoCodec;
+use crate::video_codec::{MAX_SPARE, VideoCodec};
 use std::collections::VecDeque;
 
 pub(super) const MAX_FRAME: usize = 16 * 1024 * 1024; // Same as the RTP assembler.
-// Retain one ordinary frame allocation, not the peak size of a large keyframe.
-const MAX_SPARE: usize = 1024 * 1024;
 
 /// A blocked decoder can keep at most two access units. Keep codec parameters
 /// from a superseded unit alongside the next random-access picture.
 pub(super) struct FrameQueue {
     codec: VideoCodec,
     pub(super) frames: VecDeque<(Vec<u8>, u32)>,
+    #[cfg(target_os = "macos")]
+    pub(super) initial_parameters: Option<Vec<u8>>,
     spare: Vec<u8>,
     need_idr: bool,
     skip_rasl: bool,
@@ -23,6 +23,8 @@ impl FrameQueue {
         Self {
             codec,
             frames: VecDeque::with_capacity(2),
+            #[cfg(target_os = "macos")]
+            initial_parameters: None,
             spare: Vec::new(),
             need_idr: false,
             skip_rasl: false,
@@ -44,11 +46,19 @@ impl FrameQueue {
         self.enqueue(stamp, &mut bytes.to_vec())
     }
 
+    pub(super) fn full(&self) -> bool {
+        self.frames.len() == 2
+    }
+
     pub(super) fn enqueue(&mut self, stamp: u32, bytes: &mut Vec<u8>) -> bool {
         if self.closed {
             return false;
         }
-        let full = self.frames.len() == 2;
+        // The real IDR carries its own parameter sets. A slow decoder
+        // must never give up a picture slot to a redundant warmup.
+        #[cfg(target_os = "macos")]
+        self.initial_parameters.take();
+        let full = self.full();
         if !full && !self.need_idr && !self.skip_rasl {
             let mut frame = std::mem::replace(bytes, std::mem::take(&mut self.spare));
             // Geometric growth during RTP assembly can exceed the slot budget.
@@ -182,6 +192,20 @@ mod tests {
 
     fn packets(q: &FrameQueue) -> Vec<&[u8]> {
         q.frames.iter().map(|(bytes, _)| bytes.as_slice()).collect()
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn pending_decoder_warmup_never_displaces_the_first_two_pictures() {
+        let mut q = FrameQueue::new(VideoCodec::H264);
+        q.initial_parameters = Some(vec![0, 0, 0, 2, 0x67, 1]);
+        let idr = [0, 0, 0, 2, 0x65, 1];
+        let delta = [0, 0, 0, 2, 0x41, 2];
+        assert!(!q.push(0, &idr));
+        assert!(q.initial_parameters.is_none());
+        assert!(!q.push(1500, &delta));
+        assert_eq!(packets(&q), [&idr, &delta]);
+        assert_eq!(q.dropped, 0);
     }
 
     #[test]

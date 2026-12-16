@@ -776,14 +776,15 @@ async fn stream(
             }
             Update::Frame(frame) => {
                 let now = Instant::now();
-                let pace = counters.pacing_rate(now, fps, frame.annex_b.len(), rtc.using_z1());
+                let z1 = rtc.using_z1();
+                let pace = counters.pacing_rate(z1);
                 pacer.prepare(
                     now,
                     fps,
                     pace,
                     frame.annex_b.len(),
                     counters.can_finish_early(now),
-                    counters.burst_rate(now),
+                    if z1 { 0 } else { counters.burst_rate(now) },
                 );
                 sending = Some(Sending(rtc.send_frame(frame, pacer, pace)?));
             }

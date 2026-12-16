@@ -50,6 +50,11 @@ const KEYFRAME_RETRY_MIN: Duration = Duration::from_millis(100);
 const KEYFRAME_RETRY_MAX: Duration = Duration::from_millis(500);
 
 pub trait Events: Send + Sync + 'static {
+    #[cfg(target_os = "macos")]
+    fn prepare_decoder(&self, _parameters: Vec<u8>) {}
+    fn video_full(&self) -> bool {
+        false
+    }
     /// The player may exchange the completed unit for reusable assembly storage.
     /// Return true if the decoder needs a fresh keyframe.
     fn frame(&self, length_prefixed_nals: &mut Vec<u8>, timestamp90k: u32) -> bool;
@@ -907,6 +912,9 @@ impl State {
 
 struct Video(Arc<State>, bool);
 impl video::Output for Video {
+    fn video_full(&self) -> bool {
+        self.0.events.video_full()
+    }
     fn unit(
         &mut self,
         bytes: &mut Vec<u8>,

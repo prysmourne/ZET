@@ -155,6 +155,8 @@ pub(super) struct Pacer {
 }
 
 impl Pacer {
+    const MAX_BURST: usize = 16 * video_repair::RTP_MTU;
+
     pub fn new(now: Instant, fps: u16) -> Self {
         Self {
             next: now,
@@ -197,8 +199,19 @@ impl Pacer {
         self.next.checked_sub(self.credit).unwrap_or(self.next)
     }
 
-    pub(super) fn cancel_burst(&mut self) {
-        self.burst = None;
+    // Speed up the clock, not the initial byte allowance. Keep room for at
+    // most one normal burst or scheduler quantum above that allowance, so
+    // a coalesced read cannot turn 10 ms of credit into a large router queue.
+    pub(super) fn at_rate(mut self, base: u32, rate: u32) -> Self {
+        if rate > base {
+            let rate = u64::from(rate);
+            let ordinary = self.credit.as_micros() as u64 * u64::from(base) / rate;
+            let burst = Self::MAX_BURST as u64 * 8_000_000 / (rate * 5 / 4);
+            self.credit = self
+                .credit
+                .min(Duration::from_micros(ordinary.max(burst).max(2_000)));
+        }
+        self
     }
 
     pub(super) fn deadline(self) -> Instant {
@@ -216,8 +229,7 @@ impl Pacer {
             Some((rate, _)) if now < self.normal_deadline() => rate,
             _ => u64::from(bps) * 5 / 4,
         };
-        ((rate * micros / 8_000_000) as usize)
-            .clamp(video_repair::RTP_MTU, 16 * video_repair::RTP_MTU)
+        ((rate * micros / 8_000_000) as usize).clamp(video_repair::RTP_MTU, Self::MAX_BURST)
     }
 
     pub(super) fn charge(&mut self, start: Instant, bps: u32, bytes: usize) {
@@ -618,6 +630,10 @@ impl Transport {
         self.udp.as_ref()?.rtt_ms()
     }
 
+    pub fn z1_capacity(&self, now: Instant) -> u32 {
+        self.udp.as_ref().map_or(0, |path| path.capacity(now))
+    }
+
     pub fn stop_z1(&self) {
         if let Some(path) = &self.udp {
             path.link.stop();
@@ -896,7 +912,7 @@ impl Transport {
     }
     pub fn limit_in_flight(&self, bps: u32) {
         if let Some(path) = &self.udp {
-            path.in_flight_rate.fetch_min(bps, Ordering::Relaxed);
+            path.limit_in_flight(bps);
         }
     }
     pub fn take_feedback(&self) -> FeedbackSample {
@@ -1047,6 +1063,29 @@ mod tests {
         assert_eq!((sample.received, sample.lost), (12, 3));
         let sample = feedback.take();
         assert_eq!((sample.received, sample.lost), (0, 0));
+    }
+
+    #[test]
+    fn z1_speedup_does_not_multiply_the_first_burst_or_erase_debt() {
+        let start = Instant::now();
+        let base = 7_680_000;
+        let fast = 6 * base;
+        let mut pacer = Pacer::new(start, 60);
+        let mut bytes = 0;
+        let packet = crate::z1::MTU + 48;
+        loop {
+            let clock = pacer.at_rate(base, fast);
+            if clock.deadline() > start {
+                break;
+            }
+            let batch = clock.allowance(start, fast).div_ceil(packet) * packet;
+            bytes += batch;
+            assert!(bytes < Pacer::MAX_BURST + packet);
+            pacer.charge(start, fast, batch);
+        }
+        assert_eq!(bytes, 16 * packet);
+        assert_eq!(pacer.at_rate(base, base).next, pacer.next);
+        assert_eq!(pacer.credit, Duration::from_millis(10));
     }
 
     #[test]

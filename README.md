@@ -54,7 +54,9 @@ The Windows ZIP uses the GNU Rust target and MinGW-w64. To package that target, 
 
 Z1 uses the existing host UDP port. The approved session exchanges ephemeral X25519 public keys. Each direction has its own ChaCha20-Poly1305 key. A return-path check precedes media. WebRTC carries permissions and reliable control throughout the session. Older peers and paths where Z1 fails use WebRTC for media too.
 
-- Video goes straight to the decoder when a picture is complete. Short gaps can use a selective retry or parity repair. Delivery feedback controls packet pacing and the encoder budget.
+- On a clear path, two recent delivery measurements and a low round-trip time let Z1 send a picture faster, even while the first keyframe is in flight. The encoder, audio and repair budgets stay separate. Loss or growing delay cancels the extra speed.
+- At high frame rates, Z1 measures delivery across several short pictures to catch a growing queue. When the path clears, fresh evidence of spare capacity lets a busy encoder return to its previous bitrate faster. If the pictures are too small to measure spare capacity, it probes in smaller steps.
+- Complete pictures go straight to the decoder. Short gaps can use a selective retry or parity repair. When several pictures recover together and the decoder queue fills, Z1 gives the decoder up to 1 ms to take a picture. On macOS, VideoToolbox can prepare as soon as the first packet supplies complete codec parameters.
 - Stereo Opus packets carry the preceding 10 ms block across isolated losses.
 - Pointer updates carry cumulative motion. A click or key event also travels over the ordered channel. The host checks the control grant and applies each event once.
 
@@ -69,7 +71,11 @@ cargo test --locked --release --features qa measure_approved_input_path -- --ign
 
 Compare `delivery.encodedToAssembledMs` in each `result.json` after the four-second warmup. These same-clock percentiles cover completed frames from encoder output to decoder submission. Check unmatched timestamps and displayed frame counts alongside latency. On a visible Metal surface, `delivery.captureToPresentMs` matches each presented original back to the same synthetic frame just before encoding. It excludes game rendering, input and physical display response. With `--audio`, `delivery.audioCaptureToPlayoutMs` runs from the uncompressed stereo block to decoded PCM at the scheduled playout time. It excludes hardware buffering. The input test stops at a mock host input handler.
 
-Use separate runs with `--quality` for luma and chroma PSNR. Add `--profile steady` to simulate 40 Mbit/s with 4 ms propagation in each direction, or `--profile transition` for 40 → 5 → 40 Mbit/s. Other profiles cover tail loss (`tail`), burst loss (`repair`), isolated sound losses (`audio`) and Z1 fallback (`blocked`, `cut`, `video-cut`).
+For startup, `delivery.firstEncodeToFirstPictureMs` and `delivery.firstEncodeToPresentMs` start at the first encoded picture. They include recovery if it is lost. The second value requires a Metal presentation. Use separate runs with `--quality` for luma and chroma PSNR.
+
+Add `--profile steady` or `--profile fast` for 40 or 100 Mbit/s with 4 ms propagation each way. Use `--profile edge` for a 200 → 12 Mbit/s drop or `--profile transition` for 40 → 5 → 40 Mbit/s. Other profiles cover tail loss (`tail`), burst loss (`repair`), isolated sound losses (`audio`) and Z1 fallback (`blocked`, `cut`, `video-cut`).
+
+To exercise two-packet losses, use `--profile pair --udp-video --no-video-repair` with 640×360 motion at 240 FPS and 4 Mbit/s. This isolates retries from parity. Check `link.wholePicturesDropped`, `client.filledAfterNack` and `client.keyframeRequestsSent` together.
 
 </details>
 

@@ -24,6 +24,7 @@ const NACK_DELAY: Duration = Duration::from_millis(1);
 const MAX_AU: usize = crate::z1::MAX_AU;
 
 pub(super) trait Output {
+    fn video_full(&self) -> bool;
     fn unit(
         &mut self,
         bytes: &mut Vec<u8>,
@@ -544,7 +545,7 @@ impl Unit {
         false
     }
 
-    fn nal(&mut self, nal: &[u8]) -> bool {
+    fn record_nal(&mut self, nal: &[u8]) -> bool {
         let picture = match self.codec {
             VideoCodec::H264 => {
                 let Some(&header) = nal.first() else {
@@ -563,10 +564,14 @@ impl Unit {
                 (kind <= 31).then_some(kind)
             }
         };
-        if self.bytes.len() + nal.len() + 4 > MAX_AU {
+        self.picture = self.picture.or(picture);
+        true
+    }
+
+    fn nal(&mut self, nal: &[u8]) -> bool {
+        if self.bytes.len() + nal.len() + 4 > MAX_AU || !self.record_nal(nal) {
             return false;
         }
-        self.picture = self.picture.or(picture);
         self.bytes
             .extend_from_slice(&(nal.len() as u32).to_be_bytes());
         self.bytes.extend_from_slice(nal);
@@ -658,6 +663,7 @@ mod tests {
     #[derive(Default)]
     pub(super) struct Frames {
         pub(super) frames: Vec<Vec<u8>>,
+        pub(super) capacity: Option<usize>,
         pub(super) lost: u16,
         pub(super) repairs: usize,
         nacks: Vec<u16>,
@@ -666,6 +672,10 @@ mod tests {
         confirmed: usize,
     }
     impl Output for Frames {
+        fn video_full(&self) -> bool {
+            self.capacity
+                .is_some_and(|limit| self.frames.len() >= limit)
+        }
         fn unit(&mut self, bytes: &mut Vec<u8>, _: u32, _: Duration, _: bool, _: bool) {
             self.frames.push(std::mem::take(bytes));
         }

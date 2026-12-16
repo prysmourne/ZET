@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn nuv_player_set_metalfx(p: *mut c_void, enabled: bool);
     fn nuv_player_set_vsync(p: *mut c_void, enabled: bool);
     fn nuv_player_submit(p: *mut c_void, data: *const u8, len: usize, stamp: u32) -> i32;
+    fn nuv_player_prepare(p: *mut c_void, data: *const u8, len: usize);
     fn nuv_player_set_control(p: *mut c_void, grant: *const c_char);
     fn nuv_player_set_debug_info(p: *mut c_void, text: *const u8, length: usize);
     fn nuv_player_timed_stats(p: *mut c_void, out: *mut PlayerStats);
@@ -113,11 +114,19 @@ fn decode(
                 if queue.closed {
                     return;
                 }
-                if let Some(frame) = queue.frames.pop_front() {
-                    break frame;
+                if let Some((bytes, stamp)) = queue.frames.pop_front() {
+                    break (bytes, Some(stamp));
+                }
+                if let Some(parameters) = queue.initial_parameters.take() {
+                    break (parameters, None);
                 }
                 queue = changed.wait(queue).unwrap();
             }
+        };
+        let Some(stamp) = stamp else {
+            unsafe { nuv_player_prepare(player.0.as_ptr(), bytes.as_ptr(), bytes.len()) };
+            finished = bytes;
+            continue;
         };
         let status =
             unsafe { nuv_player_submit(player.0.as_ptr(), bytes.as_ptr(), bytes.len(), stamp) };
@@ -191,6 +200,17 @@ impl Player {
                 .map_err(|e| e.to_string())?,
         );
         Ok(player)
+    }
+    pub fn prepare_decoder(&self, parameters: Vec<u8>) {
+        let (state, changed) = &*self.frames;
+        let mut queue = state.lock().unwrap();
+        if !queue.closed && queue.frames.is_empty() {
+            queue.initial_parameters = Some(parameters);
+            changed.notify_one();
+        }
+    }
+    pub fn video_full(&self) -> bool {
+        self.frames.0.lock().unwrap().full()
     }
     pub fn submit(&self, bytes: &mut Vec<u8>, timestamp: u32) -> bool {
         let (queue, changed) = &*self.frames;

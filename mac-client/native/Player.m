@@ -840,7 +840,7 @@ static void forgetDecoder(NuvPlayer *p) {
     if (p->format) { CFRelease(p->format); p->format = NULL; }
 }
 
-static int configure(NuvPlayer *p) {
+static int configure(NuvPlayer *p, BOOL required) {
     if (!p->sps || !p->pps || (p->hevc && !p->vps)) return 1;
     const uint8_t *parameters[] = {p->vps.bytes, p->sps.bytes, p->pps.bytes};
     size_t lengths[] = {p->vps.length, p->sps.length, p->pps.length};
@@ -859,14 +859,14 @@ static int configure(NuvPlayer *p) {
     BOOL supported = !result && hardware && CFEqual(hardware, kCFBooleanTrue);
     if (hardware) CFRelease(hardware);
     if (!supported) {
-        [p fail:[NSString stringWithFormat:@"The %@ hardware decoder is unavailable (VideoToolbox %d).",
+        if (required) [p fail:[NSString stringWithFormat:@"The %@ hardware decoder is unavailable (VideoToolbox %d).",
                  p->hevc ? @"H.265" : @"H.264", (int)result]];
         forgetDecoder(p);
         return -1;
     }
     result = VTSessionSetProperty(p->decoder, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
     if (result) {
-        [p fail:[NSString stringWithFormat:@"Could not configure the VideoToolbox decoder (%d).", (int)result]];
+        if (required) [p fail:[NSString stringWithFormat:@"Could not configure the VideoToolbox decoder (%d).", (int)result]];
         forgetDecoder(p);
         return -1;
     }
@@ -899,9 +899,10 @@ void *nuv_player_create(void *context, NuvPlayerEvent event, bool show_on_first_
     }
 }
 
-int nuv_player_submit(void *handle, const uint8_t *bytes, size_t size, uint32_t rtp_timestamp) {
+static int submitVideo(void *handle, const uint8_t *bytes, size_t size, uint32_t rtp_timestamp, BOOL prepare) {
     @autoreleasepool {
         NuvPlayer *p = (__bridge NuvPlayer *)handle;
+        if (prepare && p->decoder) return 0;
         if (!bytes || !size || size > UINT32_MAX) return 1;
         const uint8_t *end = bytes + size;
         size_t total = size;
@@ -926,19 +927,25 @@ int nuv_player_submit(void *handle, const uint8_t *bytes, size_t size, uint32_t 
             }
             pos = nal + len;
         }
+        if (prepare && total) return 0;
         BOOL change = p->vps != sets[0] || p->sps != sets[1] || p->pps != sets[2];
         if (atomic_exchange(&p->decoderInvalid, false) || change) {
             forgetDecoder(p);
             p->vps = sets[0]; p->sps = sets[1]; p->pps = sets[2];
             atomic_store(&p->needsKeyframe,true);
         }
-        if (!vcl) return 0;
+        if (!vcl) {
+            // Z1 can deliver complete parameter sets ahead of the first IDR.
+            // Stay on the decode thread and retry on the real frame if needed.
+            if (prepare) configure(p, NO);
+            return 0;
+        }
         if (atomic_load(&p->needsKeyframe) && !randomAccess) {
             @synchronized(p) { p->stats.dropped++; }
             return 1;
         }
         if (!p->decoder) {
-            int status = configure(p);
+            int status = configure(p, YES);
             if (status) return status;
         }
         CMBlockBufferRef block = NULL;
@@ -1014,6 +1021,12 @@ int nuv_player_submit(void *handle, const uint8_t *bytes, size_t size, uint32_t 
         }
         return 0;
     }
+}
+void nuv_player_prepare(void *handle, const uint8_t *bytes, size_t size) {
+    submitVideo(handle, bytes, size, 0, YES);
+}
+int nuv_player_submit(void *handle, const uint8_t *bytes, size_t size, uint32_t rtp_timestamp) {
+    return submitVideo(handle, bytes, size, rtp_timestamp, NO);
 }
 void nuv_player_set_metalfx(void *handle, bool enabled) {
     @autoreleasepool {

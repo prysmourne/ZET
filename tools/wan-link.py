@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 from dataclasses import dataclass
+import errno
 import json
 import sys
 import threading
@@ -33,6 +34,10 @@ class Profile:
 
 PROFILES = {
     "steady": Profile(4, 40000, 110),
+    "fast": Profile(4, 100000, 55),
+    "edge": Profile(4, 200000, 75, 12000, 40000, 4000, 17000, measure_after_warmup=True),
+    "pair": Profile(4, 40000, 50, measure_after_warmup=True,
+                    disturbances=tuple((1300 + n * 850, 2, 0) for n in range(15))),
     "blocked": Profile(3, 40000, 110, stop_z1_ms=-1),
     "cut": Profile(3, 40000, 110, stop_z1_ms=3000),
     "video-cut": Profile(3, 40000, 110, stop_z1_ms=3000, video_only=True),
@@ -76,6 +81,9 @@ class MediaLink(asyncio.DatagramProtocol):
         self.stats = {"outbound": 0, "dropped": 0, "injectedDrops": 0, "delayed": 0}
         self.markers = {}
         self.stats["z1Media"] = 0
+        if self.profile is PROFILES["pair"]:
+            self.after_last = False
+            self.stats["wholePicturesDropped"] = 0
         if self.profile.markers_only:
             self.stats["markerRetryMs"] = []
         self.disturbance = 0
@@ -137,6 +145,15 @@ class MediaLink(asyncio.DatagramProtocol):
                 marker = kind == 7 or (rtp and packet[1] & 0x80)
                 audio = kind == 11 or (rtp and (packet[1] & 0x7f) == 111)
                 selected = audio if p.audio_only else video and (not p.markers_only or marker)
+                if p is PROFILES["pair"]:
+                    # Restrict drops to the first two originals. LAST as the
+                    # second means an entire picture was lost, even though
+                    # the fixture cannot inspect the encrypted frame number.
+                    selected = bool(self.affected and kind in (6, 7)) or (self.after_last and kind == 6)
+                    if kind in (6, 7):
+                        self.after_last = kind == 7
+                    if selected and self.affected and kind == 7:
+                        self.stats["wholePicturesDropped"] += 1
                 if elapsed >= start and selected:
                     self.affected += 1
                     if self.affected == count:
@@ -220,16 +237,26 @@ async def run(args):
     async def connect(client, sock):
         await pair(client, sock, args.host_port)
 
-    server = await asyncio.start_server(connect, LOOPBACK, args.port)
-    async with server:
+    loop = asyncio.get_running_loop()
+    # TCP and UDP have independent ephemeral port spaces. A TCP port chosen
+    # by the OS can already belong to a UDP socket on this machine.
+    for attempt in range(8):
+        server = await asyncio.start_server(connect, LOOPBACK, args.port)
         port = server.sockets[0].getsockname()[1]
-        if port == args.host_port:
-            raise ValueError("The link and host must use different ports.")
-        loop = asyncio.get_running_loop()
-        _, link = await loop.create_datagram_endpoint(
-            lambda: MediaLink(args.host_port, PROFILES[args.profile]),
-            local_addr=(LOOPBACK, port),
-        )
+        try:
+            if port == args.host_port:
+                raise OSError(errno.EADDRINUSE, "The link and host must use different ports.")
+            _, link = await loop.create_datagram_endpoint(
+                lambda: MediaLink(args.host_port, PROFILES[args.profile]),
+                local_addr=(LOOPBACK, port),
+            )
+            break
+        except OSError as error:
+            server.close()
+            await server.wait_closed()
+            if args.port or error.errno != errno.EADDRINUSE or attempt == 7:
+                raise
+    async with server:
         try:
             commands = asyncio.Queue()
             threading.Thread(target=read_commands, args=(loop, commands), daemon=True).start()
