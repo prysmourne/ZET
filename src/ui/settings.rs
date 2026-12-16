@@ -305,6 +305,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut p = Settings::read(dir.path()).unwrap();
         assert_eq!(p.host_preview_minutes, 5);
+        assert!(p.prefer_z1);
         assert!(!p.show_debug_info);
         p.show_debug_info = true;
         p.vsync = false;

@@ -672,8 +672,24 @@ impl Settings {
     fn video_form(&mut self, ui: &mut Ui, displays: &SharedModes) {
         use crate::video_codec::VideoCodec;
         settings_group(ui, "Streaming", |ui| {
-            ui.checkbox(&mut self.prefer_z1, "Prefer Z1 transport (Beta)")
-                .on_hover_text("Use direct encrypted video, audio and input on new connections. Falls back to WebRTC.");
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label("Transport");
+                ComboBox::from_id_salt("stream-transport")
+                    .selected_text(if self.prefer_z1 {
+                        "Z1 (default)"
+                    } else {
+                        "WebRTC"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.prefer_z1, true, "Z1 (default)");
+                        ui.selectable_value(&mut self.prefer_z1, false, "WebRTC");
+                    })
+                    .response
+                    .labelled_by(label.id);
+                if self.prefer_z1 {
+                    secondary(ui, "Automatically falls back to WebRTC");
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 let label = ui.label("Video codec");
                 ComboBox::from_id_salt("video-codec")

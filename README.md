@@ -1,19 +1,19 @@
 <h1 id="zet" align="center">
   <img src="assets/zet-banner.webp" width="100%" alt="Zet — Remote play and desktop streaming for Windows, macOS and Linux">
 </h1>
-<p align="center"><a href="https://github.com/prysmourne/ZET/releases/tag/v0.8.7"><strong>0.8.7 · Beta</strong></a></p>
+<p align="center"><a href="https://github.com/prysmourne/ZET/releases/tag/v1.0.0"><strong>Zet 1.0.0</strong></a></p>
 
 Zet streams video and stereo audio over a direct connection. Use your mouse and keyboard to play on a remote PC, or open several computers side by side in their own windows.
 
-**Z1 experimental build** · Use the build from this branch on both computers. The public 0.8.7 downloads below use WebRTC. On the viewer, **Settings → Streaming → Prefer Z1 transport (Beta)** is on by default. Change it before connecting. **Show debug info** shows the active transport in each stream.
+**Z1 is the default transport.** Update both computers to stream video, stereo audio and input over Z1. Zet automatically switches to WebRTC when the other computer runs an older version or the network blocks Z1.
 
 ## Download
 
 | Platform | Download | Launch |
 | --- | --- | --- |
-| Windows 11 · x64 | [Windows ZIP](https://github.com/prysmourne/ZET/releases/download/v0.8.7/zet-0.8.7-windows-x64.zip) | Extract the whole archive and open `Zet.exe`. |
-| macOS 13+ · Apple Silicon | [macOS installer](https://github.com/prysmourne/ZET/releases/download/v0.8.7/zet-0.8.7-macos-arm64.pkg) | Run the installer and open Zet from Applications. |
-| Linux · x86_64, glibc 2.36+ | [Linux ZIP](https://github.com/prysmourne/ZET/releases/download/v0.8.7/zet-0.8.7-linux-x64.zip) | Extract the archive and run `./Zet/zet` in a graphical session. |
+| Windows 11 · x64 | [Windows ZIP](https://github.com/prysmourne/ZET/releases/download/v1.0.0/zet-1.0.0-windows-x64.zip) | Extract the whole archive and open `Zet.exe`. |
+| macOS 13+ · Apple Silicon | [macOS installer](https://github.com/prysmourne/ZET/releases/download/v1.0.0/zet-1.0.0-macos-arm64.pkg) | Run the installer and open Zet from Applications. |
+| Linux · x86_64, glibc 2.36+ | [Linux ZIP](https://github.com/prysmourne/ZET/releases/download/v1.0.0/zet-1.0.0-linux-x64.zip) | Extract the archive and run `./Zet/zet` in a graphical session. |
 
 Windows and macOS hosts support remote keyboard and mouse input. Linux hosts support screen and audio sharing. On Apple Silicon, the viewer uses VideoToolbox and Metal for H.264 and H.265 playback.
 
@@ -25,9 +25,11 @@ In **Settings → Streaming** on Mac, **MetalFX Spatial** upscales the picture. 
 2. On the laptop, open **Client → +** and enter the address, port and key shown by the host.
 3. Click **Accept** on the host, then open the saved computer on the client. Select **Trust this device** when approving a computer you want to reconnect from.
 
+To see the active transport, enable **Settings → Client → Show debug info** on the viewer. To use WebRTC for your next connection, select it under **Settings → Streaming → Transport**.
+
 ## Build from source
 
-The beta uses Rust 1.100.0, a C/C++ toolchain and CMake. For Z1, run the following command at the root of the `codex/zet-udp` checkout.
+Use Rust 1.100.0, a C/C++ toolchain and CMake. Run the following command at the repository root.
 
 ```sh
 cargo build --release --locked
