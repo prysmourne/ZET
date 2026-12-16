@@ -22,6 +22,7 @@ mod session;
 mod ui;
 mod video_codec;
 mod video_repair;
+mod z1;
 
 fn app_icon() -> eframe::egui::IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/zet.png"))

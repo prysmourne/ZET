@@ -101,6 +101,7 @@ pub(super) enum Message {
         #[serde(rename = "videoRepair")]
         video_repair: Option<RepairFeedback>,
     },
+    Z1Fallback,
     Bye,
 }
 
@@ -196,12 +197,16 @@ impl Pacer {
         self.next.checked_sub(self.credit).unwrap_or(self.next)
     }
 
-    fn deadline(self) -> Instant {
+    pub(super) fn cancel_burst(&mut self) {
+        self.burst = None;
+    }
+
+    pub(super) fn deadline(self) -> Instant {
         let due = self.normal_deadline();
         self.burst.map_or(due, |(_, next)| due.min(next))
     }
 
-    fn allowance(self, now: Instant, bps: u32) -> usize {
+    pub(super) fn allowance(self, now: Instant, bps: u32) -> usize {
         let headroom = self
             .credit
             .saturating_sub(self.next.saturating_duration_since(now));
@@ -215,7 +220,7 @@ impl Pacer {
             .clamp(video_repair::RTP_MTU, 16 * video_repair::RTP_MTU)
     }
 
-    fn charge(&mut self, start: Instant, bps: u32, bytes: usize) {
+    pub(super) fn charge(&mut self, start: Instant, bps: u32, bytes: usize) {
         if let Some((rate, next)) = &mut self.burst {
             *next = start + Duration::from_nanos(bytes as u64 * 8_000_000_000 / *rate);
         }
@@ -239,8 +244,8 @@ pub(super) struct CompletedFrame {
 }
 
 pub(super) struct Transport {
-    #[cfg(all(feature = "qa", target_os = "macos"))]
-    pub(super) udp: Option<crate::rtc::udp::Sender>,
+    udp: Option<super::z1::Sender>,
+    z1_fallback: bool,
     pc: Arc<RTCPeerConnection>,
     channel: Arc<RTCDataChannel>,
     track: Arc<ScreenTrack>,
@@ -498,8 +503,8 @@ impl Transport {
             track,
             hevc_available,
             sound,
-            #[cfg(all(feature = "qa", target_os = "macos"))]
             udp: None,
+            z1_fallback: false,
             protection: Protection::Off,
             parity: None,
             last_repair_open: None,
@@ -580,13 +585,69 @@ impl Transport {
         Ok(codec)
     }
 
+    pub async fn start_z1(
+        &mut self,
+        route: crate::z1::Route,
+        keys: crate::z1::KeyPair,
+        public: [u8; 32],
+        id: Uuid,
+        input: InputSink,
+    ) {
+        if let Some((link, rx, inbox)) = route.accept(keys, public, id).await {
+            self.udp = Some(super::z1::Sender::new(
+                link,
+                rx,
+                inbox,
+                self.position.clone(),
+                input,
+                self.packetizer
+                    .as_ref()
+                    .expect("Z1 starts after the answer")
+                    .0,
+            ));
+        } else {
+            let _ = self.send(serde_json::json!({"type":"z1-fallback"})).await;
+        }
+    }
+
+    pub fn using_z1(&self) -> bool {
+        self.udp.is_some()
+    }
+
+    pub fn z1_rtt_ms(&self) -> Option<f64> {
+        self.udp.as_ref()?.rtt_ms()
+    }
+
+    pub fn stop_z1(&self) {
+        if let Some(path) = &self.udp {
+            path.link.stop();
+        }
+    }
+
+    // Only switch between pictures. The fallback track shares the 90 kHz
+    // timeline so a native decoder cannot mistake the new IDR for a late frame.
+    pub async fn fallback_if_needed(&mut self) -> Result<bool, String> {
+        if self
+            .udp
+            .as_ref()
+            .is_none_or(|u| u.link.active() || u.in_picture())
+        {
+            return Ok(false);
+        }
+        self.udp.take();
+        self.z1_fallback = true;
+        self.protection = Protection::Off;
+        self.send(serde_json::json!({"type":"z1-fallback"})).await?;
+        Ok(true)
+    }
+
     pub fn start_audio(&mut self) {
         if let Some(sound) = &mut self.sound {
             #[cfg(all(feature = "qa", target_os = "macos"))]
             let synthetic = std::env::var_os("ZET_QA_AUDIO_TONE").is_some();
             #[cfg(not(all(feature = "qa", target_os = "macos")))]
             let synthetic = false;
-            sound.start(synthetic);
+            sound.start(synthetic, self.udp.as_ref().map(|u| u.link.clone()));
         }
     }
 
@@ -595,6 +656,9 @@ impl Transport {
     }
 
     pub fn repair_totals(&self) -> (u64, u64, u64) {
+        if let Some(path) = &self.udp {
+            return path.totals();
+        }
         self.parity
             .as_ref()
             .map_or((0, 0, 0), |r| r.lock().unwrap().totals())
@@ -603,7 +667,6 @@ impl Transport {
     // Prepare only after the viewer has advertised support. Opening SCTP
     // must not delay the first protected picture after a loss report.
     pub async fn prepare_repair(&mut self) {
-        #[cfg(all(feature = "qa", target_os = "macos"))]
         if self.udp.is_some() {
             return;
         }
@@ -631,7 +694,10 @@ impl Transport {
     }
 
     pub fn set_protection(&mut self, mode: Protection, rate_bps: u32) -> Protection {
-        self.protection = if let Some(writer) = &self.parity {
+        self.protection = if let Some(path) = &self.udp {
+            path.set_rate(rate_bps);
+            mode
+        } else if let Some(writer) = &self.parity {
             let mut writer = writer.lock().unwrap();
             writer.set_rate(rate_bps, mode);
             if writer.connected() {
@@ -646,6 +712,9 @@ impl Transport {
     }
 
     pub fn set_repair_rate(&self, bps: u32) {
+        if let Some(path) = &self.udp {
+            path.set_rate(bps);
+        }
         if let Some(writer) = &self.parity {
             writer.lock().unwrap().set_rate(bps, self.protection);
         }
@@ -682,27 +751,15 @@ impl Transport {
         pacer: Pacer,
         bps: u32,
     ) -> Result<JoinHandle<Result<SentFrame, String>>, String> {
-        #[cfg(all(feature = "qa", target_os = "macos"))]
         if let Some(sender) = self.udp.as_mut() {
-            let bytes = frame.annex_b.len() as u64;
-            let encoded = frame.encoded_at;
-            let send = sender.frame(frame)?;
-            return Ok(tokio::spawn(async move {
-                let start = Instant::now();
-                let packets = send.await?;
-                Ok(SentFrame {
-                    end_of_picture: true,
-                    packets,
-                    pacer,
-                    completed: Some(CompletedFrame {
-                        bytes,
-                        work: start.elapsed(),
-                        pacer_wait: Duration::ZERO,
-                        // The QA counters keep their historical RTP field names.
-                        encoded_to_last_rtp: encoded.map(|t| t.elapsed()),
-                    }),
-                })
-            }));
+            let origin = *self.origin.get_or_insert(frame.captured_at);
+            let tick = (frame
+                .captured_at
+                .saturating_duration_since(origin)
+                .as_nanos()
+                * 90_000
+                / 1_000_000_000) as u32;
+            return sender.send(frame, tick, pacer, bps, self.protection);
         }
         Ok(tokio::spawn(self.frame(frame, pacer, bps)?))
     }
@@ -731,9 +788,14 @@ impl Transport {
         let mut packets = packetizer
             .packetize(&frame.annex_b.into(), 0)
             .map_err(|e| e.to_string())?;
+        if self.z1_fallback {
+            for packet in &mut packets {
+                packet.header.timestamp = tick;
+            }
+        }
         #[cfg(all(feature = "qa", target_os = "macos"))]
         if let Some(first) = packets.first() {
-            crate::rtc::udp::encoded(first.header.timestamp, encoded);
+            crate::rtc::udp::encoded(first.header.timestamp, captured, encoded);
         }
         // The packetizer treats its entire input as one access unit. NVENC
         // can deliver a prefix while the GPU is still encoding later slices.
@@ -826,10 +888,27 @@ impl Transport {
     pub async fn keyframe_requested(&self) {
         self.keyframe.notified().await;
     }
+    pub async fn pressure(&self) {
+        match &self.udp {
+            Some(path) => path.pressure.notified().await,
+            None => std::future::pending().await,
+        }
+    }
+    pub fn limit_in_flight(&self, bps: u32) {
+        if let Some(path) = &self.udp {
+            path.in_flight_rate.fetch_min(bps, Ordering::Relaxed);
+        }
+    }
     pub fn take_feedback(&self) -> FeedbackSample {
+        if let Some(path) = &self.udp {
+            return path.take_feedback();
+        }
         self.feedback.take()
     }
     pub fn take_loss(&self) -> Option<f64> {
+        if let Some(path) = &self.udp {
+            return path.take_loss();
+        }
         self.loss
             .swap(0, Ordering::Relaxed)
             .checked_sub(1)
@@ -856,6 +935,7 @@ impl Transport {
     }
 
     fn stop_media(&mut self) {
+        self.udp.take();
         self.sound.take();
         self.parity.take();
     }
@@ -1261,19 +1341,116 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn approved_native_ip_session_transfers_h264_and_honors_control_generation() {
-        timeout(Duration::from_secs(20), async {
+        approved_session(false, InputRun::Verify).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn approved_z1_session_transfers_media_and_honors_control_generation() {
+        approved_session(true, InputRun::Verify).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn ordered_channel_recovers_clicks_keys_and_last_motion_when_all_z1_input_is_lost() {
+        approved_session(true, InputRun::DropDirect).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "release loopback timing, run serially with --nocapture"]
+    async fn measure_approved_input_path() {
+        for z1 in [false, true, true, false, false, true] {
+            approved_session(z1, InputRun::Measure).await;
+        }
+    }
+
+    async fn measure_inputs(
+        z1: bool,
+        peer: &Peer,
+        lease: Uuid,
+        applied: &mut mpsc::UnboundedReceiver<(Uuid, InputEvent, Instant)>,
+    ) {
+        let grant = lease.to_string();
+        for pointer in [true, false] {
+            let count = if pointer { 2_000 } else { 500 };
+            let mut timings = Vec::with_capacity(count);
+            for i in 0..count + 100 {
+                let pressed = i % 2 == 0;
+                let event = if pointer {
+                    serde_json::json!({"type":"relative","dx":if pressed { 1 } else { -1 },"dy":0})
+                } else {
+                    serde_json::json!({"type":"key","code":"KeyW","down":pressed})
+                };
+                let begin = Instant::now();
+                peer.input(event, &grant).await.unwrap();
+                let (id, actual, received) = applied.recv().await.unwrap();
+                assert_eq!(id, lease);
+                match actual {
+                    InputEvent::Relative { dx, dy } if pointer => {
+                        assert_eq!((dx, dy), (if pressed { 1 } else { -1 }, 0))
+                    }
+                    InputEvent::Key { code, down, .. } if !pointer => {
+                        assert!(code == "KeyW" && down == pressed)
+                    }
+                    _ => panic!("unexpected input {actual:?}"),
+                }
+                if i >= 100 {
+                    timings.push(received.duration_since(begin).as_nanos());
+                }
+            }
+            timings.sort_unstable();
+            eprintln!(
+                "input_us path={} type={} n={count} p50={:.3} p95={:.3} p99={:.3}",
+                if z1 { "Z1" } else { "WebRTC" },
+                if pointer { "move" } else { "key" },
+                timings[count / 2 - 1] as f64 / 1000.,
+                timings[count * 95 / 100 - 1] as f64 / 1000.,
+                timings[count * 99 / 100 - 1] as f64 / 1000.
+            );
+        }
+    }
+
+    enum InputRun {
+        Verify,
+        Measure,
+        DropDirect,
+    }
+
+    // Drop complete encrypted input packets ahead of the host receiver.
+    // Keep probes and media feedback intact so this tests input recovery
+    // without forcing a switch of the entire session to WebRTC.
+    fn drop_direct_input(route: &mut crate::z1::Route) -> mpsc::UnboundedReceiver<u8> {
+        use crate::z1::{BOUNDARY, MAGIC, MOTION};
+        let (forward, filtered) = mpsc::channel(128);
+        let mut inbox = std::mem::replace(&mut route.inbox, filtered);
+        let (lost, observed) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(packet) = inbox.recv().await {
+                let kind = packet.bytes[MAGIC.len()];
+                if matches!(kind, MOTION | BOUNDARY) {
+                    let _ = lost.send(kind);
+                } else if forward.send(packet).await.is_err() {
+                    break;
+                }
+            }
+        });
+        observed
+    }
+
+    async fn approved_session(z1: bool, run: InputRun) {
+        let session = async {
             let (tx, mut events) = mpsc::channel(32);
             let stop = watch::channel(None).0;
             let ip = IpAddr::from([127, 0, 0, 1]);
             let (inputs, mut applied) = mpsc::unbounded_channel();
             let sink: InputSink = Arc::new(move |grant, event| {
-                let _ = inputs.send((grant, event));
+                let _ = inputs.send((grant, event, Instant::now()));
             });
-            let mut sender = Transport::new(tx, stop, sink, Some(ip), false, false)
+            let mut sender = Transport::new(tx, stop, sink.clone(), Some(ip), false, false)
                 .await
                 .unwrap();
             let id = Uuid::new_v4();
-            let offer = sender.offer(id).await.unwrap();
+            let keys = crate::z1::KeyPair::new().unwrap();
+            let mut offer = sender.offer(id).await.unwrap();
+            offer.z1 = Some(keys.public);
             let directory = tempfile::tempdir().unwrap();
             let host = direct::HostIdentity::load(
                 directory.path(),
@@ -1333,7 +1510,8 @@ mod tests {
             )
             .await
             .unwrap();
-            let code = Invitation::new(
+            let client = Arc::new(client);
+            let mut answer = Invitation::new(
                 id,
                 "answer",
                 sdp,
@@ -1347,9 +1525,19 @@ mod tests {
                     )),
                     ..Default::default()
                 },
-            )
-            .encoded()
-            .unwrap();
+            );
+            let mut reader = None;
+            if z1 {
+                let (public, viewer) =
+                    crate::z1::Viewer::prepare(address, offer.z1.unwrap(), offer.id)
+                        .await
+                        .unwrap();
+                answer.z1 = Some(public);
+                reader = Some(tokio::spawn(
+                    client.clone().read_udp(viewer, VideoCodec::H264),
+                ));
+            }
+            let code = answer.encoded().unwrap();
             direct::send_answer(address, &key, request, &code)
                 .await
                 .unwrap();
@@ -1371,23 +1559,53 @@ mod tests {
             );
             sender.answer(&answer).await.unwrap();
             while !matches!(events.recv().await.unwrap(), Event::Open) {}
+            let mut lost = None;
+            if z1 {
+                let mut route = binding.z1.take().unwrap();
+                if matches!(run, InputRun::DropDirect) {
+                    lost = Some(drop_direct_input(&mut route));
+                }
+                sender
+                    .start_z1(route, keys, answer.z1.unwrap(), answer.id, sink)
+                    .await;
+            }
+            assert_eq!(sender.using_z1(), z1);
             sender
                 .send(serde_json::json!({"type":"ping","seq":123,"hostVideo":{"controlStatus":"ready"}}))
                 .await
                 .unwrap();
-            while !matches!(events.recv().await.unwrap(), Event::Message(Message::Pong { seq: 123 })) {}
-            assert_eq!(client.stats().control_status, Some(crate::input::ControlStatus::Ready));
+            while !matches!(
+                events.recv().await.unwrap(),
+                Event::Message(Message::Pong { seq: 123 })
+            ) {}
+            assert_eq!(
+                client.stats().control_status,
+                Some(crate::input::ControlStatus::Ready)
+            );
             assert!(granted.borrow().is_none());
             let captured = Instant::now();
             // The SPS/PPS prefix and the IDR arrive separately from the
             // encoder. Only the final slice must close the access unit.
             let mut prefix = frame_at(PICTURE[..23].to_vec(), captured);
             prefix.end_of_picture = false;
-            let partial = sender.frame(prefix, Pacer::new(captured, 60), 8_000_000)
-                .unwrap().await.unwrap();
-            assert!(!partial.end_of_picture && partial.packets > 0);
-            let sent = sender.frame(frame_at(PICTURE[23..].to_vec(), captured), partial.pacer, 8_000_000)
-                .unwrap().await.unwrap();
+            let partial = sender
+                .send_frame(prefix, Pacer::new(captured, 60), 8_000_000)
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!partial.end_of_picture);
+            assert_eq!(partial.packets == 0, z1);
+            let sent = sender
+                .send_frame(
+                    frame_at(PICTURE[23..].to_vec(), captured),
+                    partial.pacer,
+                    8_000_000,
+                )
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
             let (first, ts) = frames.recv().await.unwrap();
             // The receiving assembler preserves SPS/PPS and the coded slice.
             let mut payloads = Vec::new();
@@ -1401,15 +1619,31 @@ mod tests {
             assert!(rest.is_empty());
             assert_eq!(payloads, PICTURE);
             sender
-                .frame(frame_at(PICTURE.to_vec(), captured + Duration::from_millis(40)), sent.pacer, 8_000_000)
-                .unwrap().await
+                .send_frame(
+                    frame_at(PICTURE.to_vec(), captured + Duration::from_millis(40)),
+                    sent.pacer,
+                    8_000_000,
+                )
+                .unwrap()
+                .await
+                .unwrap()
                 .unwrap();
             assert_eq!(frames.recv().await.unwrap().1.wrapping_sub(ts), 3600);
-            // An H.264 access unit delimiter produces no video RTP packet.
-            let aud = sender.frame(frame_at(vec![0, 0, 1, 9, 0xf0], Instant::now()), sent.pacer, 8_000_000)
-                .unwrap().await.unwrap();
-            assert_eq!(aud.packets, 0);
-            assert!(aud.completed.is_none());
+            assert_eq!(client.stats().z1_active, z1);
+            if !z1 {
+                // An H.264 access unit delimiter produces no video RTP packet.
+                let aud = sender
+                    .frame(
+                        frame_at(vec![0, 0, 1, 9, 0xf0], Instant::now()),
+                        sent.pacer,
+                        8_000_000,
+                    )
+                    .unwrap()
+                    .await
+                    .unwrap();
+                assert_eq!(aud.packets, 0);
+                assert!(aud.completed.is_none());
+            }
 
             let lease = Uuid::new_v4();
             let grant_id = lease.to_string();
@@ -1433,7 +1667,7 @@ mod tests {
             let (mut dx, mut dy, mut absolute) = (0, 0, None);
             let mut held = false;
             loop {
-                let (grant, event) = applied.recv().await.unwrap();
+                let (grant, event, _) = applied.recv().await.unwrap();
                 assert_eq!(grant, lease);
                 match event {
                     InputEvent::Relative { dx: x, dy: y } => {
@@ -1455,6 +1689,48 @@ mod tests {
                     other => panic!("unexpected input: {other:?}"),
                 }
             }
+            if z1 {
+                assert_eq!(client.stats().z1_motion_sent, 3);
+                assert_eq!(client.stats().z1_boundaries_sent, 2);
+            }
+            for down in [true, false] {
+                client
+                    .input(
+                        serde_json::json!({"type":"key","code":"KeyW","down":down}),
+                        &grant_id,
+                    )
+                    .await
+                    .unwrap();
+                let (grant, event, _) = applied.recv().await.unwrap();
+                assert_eq!(grant, lease);
+                assert!(
+                    matches!(event, InputEvent::Key {code,down:pressed,..} if code == "KeyW" && pressed==down)
+                );
+            }
+            if matches!(run, InputRun::Measure) {
+                measure_inputs(z1, &client, lease, &mut applied).await;
+            }
+            if let Some(mut lost) = lost {
+                // There is no following click to confirm this final movement.
+                client
+                    .input(
+                        serde_json::json!({"type":"relative","dx":-11,"dy":9}),
+                        &grant_id,
+                    )
+                    .await
+                    .unwrap();
+                let (grant, event, _) = applied.recv().await.unwrap();
+                assert_eq!(grant, lease);
+                assert!(matches!(event, InputEvent::Relative { dx: -11, dy: 9 }));
+                let mut moves = 0;
+                for _ in 0..8 {
+                    if lost.recv().await.unwrap() == crate::z1::MOTION {
+                        moves += 1;
+                    }
+                }
+                assert_eq!(moves, 4);
+                assert!(client.stats().z1_active);
+            }
             sender
                 .send(serde_json::json!({"type":"grant","id":null}))
                 .await
@@ -1462,15 +1738,60 @@ mod tests {
             granted.wait_for(Option::is_none).await.unwrap();
             client.input(press, &grant_id).await.unwrap();
             // Simulate a snapshot already in flight when the old lease expired.
-            motion.send_text(serde_json::json!({
-                "type":"motion", "grant":lease, "epoch":2,
-                "sample":{"seq":1, "mode":"relative", "dx":90, "dy":3}
-            }).to_string()).await.unwrap();
+            motion
+                .send_text(
+                    serde_json::json!({
+                        "type":"motion", "grant":lease, "epoch":2,
+                        "sample":{"seq":1, "mode":"relative", "dx":90, "dy":3}
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap();
             assert!(
                 timeout(Duration::from_millis(50), applied.recv())
                     .await
                     .is_err()
             );
+            if z1 {
+                let mut prefix =
+                    frame_at(PICTURE[..23].to_vec(), captured + Duration::from_millis(80));
+                prefix.end_of_picture = false;
+                sender
+                    .send_frame(prefix, sent.pacer, 8_000_000)
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                sender.udp.as_ref().unwrap().link.stop();
+                assert!(!sender.fallback_if_needed().await.unwrap());
+                let tail = frame_at(PICTURE[23..].to_vec(), captured + Duration::from_millis(80));
+                assert!(
+                    sender
+                        .send_frame(tail, sent.pacer, 8_000_000)
+                        .unwrap()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .completed
+                        .is_none()
+                );
+                assert!(sender.fallback_if_needed().await.unwrap());
+                sender
+                    .send_frame(
+                        frame_at(PICTURE.to_vec(), captured + Duration::from_millis(120)),
+                        sent.pacer,
+                        8_000_000,
+                    )
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (picture, stamp) = frames.recv().await.unwrap();
+                assert_eq!(stamp.wrapping_sub(ts), 10800);
+                assert_eq!(first, picture);
+                assert!(!client.stats().z1_active);
+            }
             crate::host::close_network(Some(sender), Some(binding)).await;
             states
                 .wait_for(|s| matches!(s.as_str(), "closed" | "disconnected" | "failed"))
@@ -1478,11 +1799,15 @@ mod tests {
                 .unwrap();
             assert_eq!(states.borrow().as_str(), "closed");
             client.close().await;
+            if let Some(reader) = reader {
+                reader.await.unwrap();
+            }
             // Completed teardown frees both addresses for the very next session.
             let _tcp = tokio::net::TcpListener::bind(address).await.unwrap();
             let _udp = tokio::net::UdpSocket::bind(address).await.unwrap();
-        })
-        .await
-        .expect("complete two-party native session");
+        };
+        timeout(Duration::from_secs(20), session)
+            .await
+            .expect("complete two-party native session");
     }
 }

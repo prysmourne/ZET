@@ -9,6 +9,10 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <stdatomic.h>
 
+#ifdef NUVION_CAPTURE_TEST
+static void rememberPicture(const uint8_t *bytes, size_t size, BOOL hevc, CMTime pts, uint32_t fps);
+#endif
+
 static void errorText(char **out, NSString *reason) { *out = strdup(reason.UTF8String); }
 static NSString *const entireDesktop = @"entire-screen";
 static NSString *const layoutChanged = @"The display layout changed. Select Entire Screen again.";
@@ -368,6 +372,10 @@ bool nuv_capture_thumbnail(void *handle, unsigned width, unsigned height, uint8_
         data = copy.mutableBytes;
         if (CMBlockBufferCopyDataBytes(block,0,size,data)) { [self fail:@"Could not read the video frame."]; return; }
     }
+#ifdef NUVION_CAPTURE_TEST
+    if (_choice.synthetic && getenv("ZET_QA_MEASURE_PSNR"))
+        rememberPicture((const uint8_t *)data,size,_hevc,CMSampleBufferGetPresentationTimeStamp(sample),_fps);
+#endif
     double now = CACurrentMediaTime();
     uint64_t us = (uint64_t)(fmax(0,now-start)*1e6);
     atomic_fetch_add(&encoded,1); atomic_fetch_add(&encodeUs,us);

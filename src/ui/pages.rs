@@ -672,6 +672,8 @@ impl Settings {
     fn video_form(&mut self, ui: &mut Ui, displays: &SharedModes) {
         use crate::video_codec::VideoCodec;
         settings_group(ui, "Streaming", |ui| {
+            ui.checkbox(&mut self.prefer_z1, "Prefer Z1 transport (Beta)")
+                .on_hover_text("Use direct encrypted video, audio and input on new connections. Falls back to WebRTC.");
             ui.horizontal_wrapped(|ui| {
                 let label = ui.label("Video codec");
                 ComboBox::from_id_salt("video-codec")

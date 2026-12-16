@@ -8,8 +8,14 @@
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CABase.h>
+#import <QuartzCore/CATransaction.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <stdatomic.h>
+#ifdef NUVION_CAPTURE_TEST
+extern uint64_t nuv_quality_match(const uint8_t *, size_t, BOOL);
+extern void nuv_quality_measure(CVPixelBufferRef, uint64_t);
+extern void zet_qa_presented(uint32_t, double);
+#endif
 
 // A sibling of the Metal surface, so even a click through the text uses the
 // same video coordinates and first responder as a click on the picture.
@@ -585,16 +591,25 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
 }
 -(BOOL)drawLatest {
     @autoreleasepool {
-        BOOL pairs;
+        BOOL pairs, originalOnly;
         @synchronized(self) {
             if (!_latest || _stopped || _fatal) { _renderQueued = NO; return NO; }
             pairs = stats.generation.state == NuvGenActive;
+            originalOnly = stats.generation.state == NuvGenOff;
         }
-        // Only an active pair needs a third drawable alongside the visible
-        // picture. Keep the two-buffer latency bound in bypass mode.
-        if (_pairedDrawables != pairs) {
-            _metal.maximumDrawableCount = pairs ? 3 : 2;
-            _pairedDrawables = pairs;
+        // Only the serial draw queue changes the presentation mode. A frame
+        // pair needs the command buffer's minimum-duration presentation API.
+        BOOL transaction = originalOnly && _metal.displaySyncEnabled;
+        if (_metal.presentsWithTransaction != transaction || _pairedDrawables != pairs) {
+            // The draw queue has no run loop to commit implicit layer changes.
+            [CATransaction begin];
+            _metal.presentsWithTransaction = transaction;
+            // A pair needs a third drawable alongside the visible picture.
+            if (_pairedDrawables != pairs) {
+                _metal.maximumDrawableCount = pairs ? 3 : 2;
+                _pairedDrawables = pairs;
+            }
+            [CATransaction commit];
         }
         id<CAMetalDrawable> drawable = [self nextDrawable];
         id image;
@@ -606,13 +621,13 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
             timestamp = _latestTimestamp;
             arrival = _latestArrival;
             enableFX = _enableFX; resizing = _liveResize || _fullScreenTransition;
-            generate = stats.generation.state != NuvGenOff && !resizing;
+            generate = !transaction && stats.generation.state != NuvGenOff && !resizing;
             if (!image || _stopped) { _renderQueued = NO; return NO; }
         }
         double hold = 0;
         if (drawable && generate) {
             id middle = [self midpointFor:image timestamp:timestamp arrival:arrival hold:&hold];
-            if (middle && [self render:middle original:image drawable:drawable start:start ready:arrival hold:0
+            if (middle && [self render:middle original:image drawable:drawable timestamp:timestamp start:start ready:arrival hold:0
                                metalFX:enableFX resizing:resizing]) {
                 drawable = nil;
                 drawable = [self nextDrawable];
@@ -626,13 +641,13 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
                 return YES;
             }
         }
-        [self render:image original:image drawable:drawable start:start ready:arrival hold:hold
+        [self render:image original:image drawable:drawable timestamp:timestamp start:start ready:arrival hold:hold
             metalFX:enableFX resizing:resizing];
         return YES;
     }
 }
 -(BOOL)render:(id)image original:(id)original drawable:(id<CAMetalDrawable>)drawable
-        start:(double)start ready:(double)ready hold:(double)hold metalFX:(BOOL)enableFX resizing:(BOOL)resizing {
+        timestamp:(uint32_t)timestamp start:(double)start ready:(double)ready hold:(double)hold metalFX:(BOOL)enableFX resizing:(BOOL)resizing {
     BOOL generated = image != original;
     CVPixelBufferRef buffer = (__bridge CVPixelBufferRef)image;
     CVPixelBufferRef reference = (__bridge CVPixelBufferRef)original;
@@ -756,6 +771,9 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
     double commit = CACurrentMediaTime();
     [drawable addPresentedHandler:^(id<MTLDrawable> frame) {
         double when = frame.presentedTime;
+#ifdef NUVION_CAPTURE_TEST
+        if (!generated && when > 0) zet_qa_presented(timestamp,CACurrentMediaTime() - when);
+#endif
         @synchronized(self) {
             if (generated) {
                 if (when > 0) self->stats.generation.presented++;
@@ -775,9 +793,19 @@ static id<MTLRenderCommandEncoder> videoPass(id<MTLCommandBuffer> command, id<MT
             }
         }
     }];
-    if (hold > 0) [command presentDrawable:drawable afterMinimumDuration:hold];
-    else [command presentDrawable:drawable];
-    [command commit];
+    if (_metal.presentsWithTransaction) {
+        // With V-Sync, submit the surface in this Core Animation transaction.
+        // Wait only for scheduling, never GPU completion or a display callback.
+        [CATransaction begin];
+        [command commit];
+        [command waitUntilScheduled];
+        [drawable present];
+        [CATransaction commit];
+    } else {
+        if (hold > 0) [command presentDrawable:drawable afterMinimumDuration:hold];
+        else [command presentDrawable:drawable];
+        [command commit];
+    }
     // Release cached plane textures of decoder buffers no longer in use.
     CVMetalTextureCacheFlush(_cache, 0);
     return YES;
@@ -951,6 +979,9 @@ int nuv_player_submit(void *handle, const uint8_t *bytes, size_t size, uint32_t 
             return 1;
         }
         if (randomAccess) atomic_store(&p->needsKeyframe, false);
+#ifdef NUVION_CAPTURE_TEST
+        uint64_t qualityTick = getenv("ZET_QA_MEASURE_PSNR") ? nuv_quality_match(bytes,size,p->hevc) : 0;
+#endif
         double submitted = CACurrentMediaTime();
         result = VTDecompressionSessionDecodeFrameWithOutputHandler(p->decoder, sample,
             kVTDecodeFrame_EnableAsynchronousDecompression, NULL,
@@ -966,6 +997,9 @@ int nuv_player_submit(void *handle, const uint8_t *bytes, size_t size, uint32_t 
                         @synchronized(p) { p->stats.dropped++; }
                     } else {
                         [p receive:image submitted:submitted timestamp:rtp_timestamp];
+#ifdef NUVION_CAPTURE_TEST
+                        if (qualityTick) nuv_quality_measure(image,qualityTick);
+#endif
                     }
                     dispatch_semaphore_signal(p->decodeSlots);
                 }

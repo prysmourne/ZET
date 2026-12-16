@@ -36,7 +36,7 @@ pub(super) struct Counters {
 }
 
 impl Counters {
-    pub fn new(start: Instant, prev: Stats, budget: u32, sound: bool) -> Self {
+    pub fn new(start: Instant, prev: Stats, budget: u32, sound: bool, z1: bool) -> Self {
         Self {
             bytes: 0,
             packets: 0,
@@ -53,7 +53,7 @@ impl Counters {
             prev,
             probe: AutoProbe::new(start),
             budget,
-            rates: MediaRates::new(budget, sound, Default::default()),
+            rates: MediaRates::new(budget, sound, Default::default(), z1),
             delivery: Delivery::default(),
             queue: QueueDelay::default(),
             prev_repair_bytes: 0,
@@ -103,11 +103,11 @@ impl Counters {
         }
         self.seq
     }
-    pub fn pong(&mut self, seq: u64, now: Instant) {
+    pub fn pong(&mut self, seq: u64, now: Instant, media_rtt: Option<f64>) {
         if let Some(elapsed) = self.rtt.reply(seq, now) {
             let ms = elapsed.as_secs_f64() * 1000.0;
             self.rtt_ms = Some(ms);
-            self.queue.observe(now, ms);
+            self.queue.observe(now, media_rtt.unwrap_or(ms));
         }
     }
 
@@ -119,7 +119,8 @@ impl Counters {
         rtc: &mut Transport,
     ) -> Result<(), String> {
         rtc.prepare_repair().await;
-        self.delivery.observe(now, feedback, self.rtt_ms);
+        self.delivery
+            .observe(now, feedback, rtc.z1_rtt_ms().or(self.rtt_ms));
         let previous = self.protection;
         if self.delivery.mode(now) != previous {
             self.update_protection(source, rtc, now, self.sound);
@@ -142,12 +143,12 @@ impl Counters {
         include_audio: bool,
     ) {
         let mode = self.delivery.mode(now);
-        let offered = MediaRates::new(self.budget, include_audio, mode);
+        let offered = MediaRates::new(self.budget, include_audio, mode, rtc.using_z1());
         let active = rtc.set_protection(mode, offered.repair);
         let rates = if active == mode {
             offered
         } else {
-            MediaRates::new(self.budget, include_audio, active)
+            MediaRates::new(self.budget, include_audio, active, rtc.using_z1())
         };
         if rates.video != self.rates.video {
             source.set_bitrate(rates.video);
@@ -157,41 +158,102 @@ impl Counters {
         self.protection = active;
     }
 
-    pub fn can_finish_early(&self, now: Instant) -> bool {
+    fn clear_path(&self, now: Instant) -> bool {
         self.clean_report
             .is_some_and(|at| now - at < Duration::from_secs(2))
             && self.queue.near_baseline(now)
-            && self.protection == Protection::Off
+    }
+
+    pub fn can_finish_early(&self, now: Instant) -> bool {
+        self.clear_path(now) && self.protection == Protection::Off
     }
 
     pub fn burst_rate(&self, now: Instant) -> u32 {
         self.queue.burst_rate(now)
     }
 
-    /// Reacts to transport feedback between the one-second samples.
-    pub fn react(&mut self, source: &Stream, rtc: &Transport, now: Instant) {
-        let sample = rtc.take_feedback();
-        let delay_cut = self.queue.timing(now, &sample, self.budget);
+    // Only the packet clock changes. The encoder, audio and parity retain
+    // their allocations. Large pictures need stronger evidence of spare
+    // capacity. A stale or loaded path always uses the ordinary pacer.
+    pub fn pacing_rate(&self, now: Instant, fps: u16, bytes: usize, z1: bool) -> u32 {
+        if !z1 {
+            return self.rates.video;
+        }
+        // Z1 charges both original and parity datagrams to the same pacer.
+        // Limiting it to the encoder share would charge FEC twice and leave
+        // a growing backlog even when the network is clear.
+        let base = self.rates.video + self.rates.repair;
+        if !self.clear_path(now) {
+            return base;
+        }
+        let available = self.burst_rate(now);
+        let large = bytes as u64 * 8 * u64::from(fps) > u64::from(base) * 2;
+        if (large || self.protection != Protection::Off) && available < base.saturating_mul(3) {
+            return base;
+        }
+        // Pacer includes 25% wire headroom; keep the resulting wire clock
+        // inside the measured capacity even when the network is faster.
+        (available / 5 * 4).clamp(base, base.saturating_mul(if large { 2 } else { 3 }))
+    }
+
+    // After a cut, VideoToolbox can spend the entire new allocation at
+    // half frame rate. Once the route reopens the pacer no longer blocks,
+    // but that encoder limit persists. Quiet desktops must not trigger it.
+    fn recovery_needed(&self, fps: u16, seconds: f64) -> bool {
+        let frames = self.frames as f64;
+        let target = f64::from(fps);
+        let paced = self.frames != 0 && self.pacer_wait.as_secs_f64() * target >= 2. * frames;
+        paced
+            || (self.backoff.is_some()
+                && self.queue.clean_interval()
+                && self.frames > 1
+                && frames < seconds * target * 0.8
+                && self.bytes as f64 * 8. >= seconds * f64::from(self.rates.video) * 0.8)
+    }
+
+    fn feedback_budget(
+        &mut self,
+        now: Instant,
+        sample: &super::media::FeedbackSample,
+        z1: bool,
+    ) -> Option<u32> {
+        let mut delay_cut = self.queue.timing(now, sample, self.budget);
+        if z1 {
+            delay_cut = delay_cut
+                .map(|target| QueueDelay::drain_target(self.budget, target, sample.delivery_bps));
+        }
         if sample.lost != 0 || self.queue.growing() {
             self.clean_report = None;
         }
-        // Packets sent before the last cut are still reported lost for about an RTT.
+        let pressure = sample
+            .pressure_bps
+            .and_then(|rate| QueueDelay::pressure_target(self.budget, rate));
+        // Loss and queue reports may still describe packets sent before a
+        // small cut. A train measuring a lower bottleneck is independent:
+        // applying 80% of that rate cannot trigger another cut at that rate.
         let settle = Duration::from_millis(self.rtt_ms.map_or(0, |ms| ms as u64) + 100)
             .max(Duration::from_millis(500));
         if self.backoff.is_some_and(|at| now - at < settle) {
-            return;
+            return pressure;
         }
         let loss_cut = self
             .queue
-            .loss_backoff(now, self.budget, sample.received, sample.lost);
-        let Some(budget) = loss_cut.into_iter().chain(delay_cut).min() else {
+            .loss_backoff(now, self.budget, sample.received, sample.lost, z1);
+        loss_cut.into_iter().chain(delay_cut).chain(pressure).min()
+    }
+
+    /// Reacts to transport feedback between the one-second samples.
+    pub fn react(&mut self, source: &Stream, rtc: &Transport, now: Instant) {
+        let Some(budget) = self.feedback_budget(now, &rtc.take_feedback(), rtc.using_z1()) else {
             return;
         };
         self.budget = budget;
+        self.clean_report = None;
         self.backoff = Some(now);
         // Discard evidence of spare capacity from before the cut.
         self.probe = AutoProbe::new(now);
-        self.rates = MediaRates::new(budget, self.sound, self.protection);
+        self.rates = MediaRates::new(budget, self.sound, self.protection, rtc.using_z1());
+        rtc.limit_in_flight(self.rates.video + self.rates.repair);
         source.set_bitrate(self.rates.video);
         rtc.set_repair_rate(self.rates.repair);
     }
@@ -246,6 +308,8 @@ impl Counters {
         } else if loss == Some(0.) {
             self.clean_report = Some(now);
         }
+        let previous_budget = self.budget;
+        let capacity = std::mem::take(&mut self.queue.peak_burst_bps);
         if let Some(mbps) = options.bitrate_mbps {
             // A reopened link can deliver bursts much faster than the reduced
             // budget. Require two clean intervals near the RTT floor before
@@ -264,14 +328,50 @@ impl Counters {
                 / u64::from(self.rates.video.max(1));
             self.probe
                 .observe(equivalent, self.frames, loss, self.can_finish_early(now));
-            self.budget = self.probe.target(
-                now,
-                fps,
-                self.budget,
-                auto_ceiling(width, height, fps),
-                congested,
+            let base = auto_ceiling(width, height, fps);
+            let spare = if rtc.using_z1() && self.can_finish_early(now) {
+                self.burst_rate(now)
+            } else {
+                0
+            };
+            let ceiling = if rtc.using_z1() {
+                super::bitrate::quality_ceiling(base, self.budget, spare)
+            } else {
+                base
+            };
+            self.budget = self.probe.target(now, fps, self.budget, ceiling, congested);
+            // The ordinary demand probe still has to approve a raise. On a
+            // reopened Z1 path, recover up to twice the previous allocation
+            // while using at most half the measured burst capacity.
+            if self.budget > previous_budget && loss == Some(0.) {
+                self.budget = self
+                    .budget
+                    .max((spare / 2).min(previous_budget * 2).min(ceiling));
+            }
+            if rtc.using_z1() {
+                self.budget = self
+                    .queue
+                    .limit_auto_growth(previous_budget, self.budget, capacity);
+            }
+        }
+        // Restore only on two clean delivery estimates with spare capacity,
+        // zero reported loss and a round trip near the recent floor.
+        if rtc.using_z1()
+            && self.clear_path(now)
+            && capacity >= previous_budget.saturating_mul(2)
+            && self.recovery_needed(fps, seconds)
+        {
+            let cap = options.bitrate_mbps.map_or_else(
+                || auto_ceiling(width, height, fps),
+                |mbps| u32::from(mbps) * 1_000_000,
+            );
+            self.budget = self.budget.max(
+                (capacity / 5 * 4)
+                    .min(previous_budget.saturating_mul(2))
+                    .min(cap),
             );
         }
+        self.budget = self.queue.limit_probe(now, previous_budget, self.budget);
         let include_audio = sound.as_ref().is_some_and(|s| s.state != "unavailable");
         self.update_protection(source, rtc, now, include_audio);
         let rates = self.rates;
@@ -310,7 +410,7 @@ impl Counters {
             "mediaBudgetKbps": f64::from(self.budget) / 1000.,
             "repairBudgetKbps": f64::from(rates.repair) / 1000.,
             "audioBudgetKbps": f64::from(rates.audio) / 1000.,
-            "repairPercent": active.nominal_percent(),
+            "repairPercent": active.nominal_percent(rtc.using_z1()),
             "repairPacketsSent": parity_packets, "repairPacketsSkipped": skipped,
             "repairKbps": repair_bytes as f64 * 0.008 / seconds,
             "systemAudio": sound,
@@ -326,6 +426,10 @@ impl Counters {
             "encodeMs": null,
             "fractionLost": loss
         });
+        if rtc.using_z1() {
+            sample["z1PeakBurstKbps"] = json!(capacity / 1000);
+        }
+        sample["z1RttMs"] = json!(rtc.z1_rtt_ms());
         sample["twccBurstKbps"] = json!(if self.can_finish_early(now) {
             self.burst_rate(now) / 1000
         } else {
@@ -348,9 +452,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reopened_path_recovers_a_saturated_half_rate_encoder_but_not_an_idle_desktop() {
+        let now = Instant::now();
+        let mut c = Counters::new(now, Stats::default(), 2_449_000, true, true);
+        c.frames = 30;
+        c.bytes = 2_103_000 / 8;
+        c.pacer_wait = Duration::from_millis(60);
+        c.queue.peak_growth_us = Some(1_000);
+        assert!(!c.recovery_needed(60, 1.));
+        c.backoff = Some(now);
+        assert!(c.recovery_needed(60, 1.));
+        assert!(!c.recovery_needed(30, 1.));
+        c.queue.peak_growth_us = Some(9_000);
+        assert!(!c.recovery_needed(60, 1.));
+        c.queue.peak_growth_us = Some(1_000);
+        c.bytes /= 4;
+        assert!(!c.recovery_needed(60, 1.));
+        c.pacer_wait = Duration::from_millis(1_010);
+        assert!(c.recovery_needed(60, 1.));
+        c.frames = 0;
+        assert!(!c.recovery_needed(60, 1.));
+    }
+
+    #[test]
+    fn new_bottleneck_can_override_a_recent_mild_cut_but_same_signal_cannot_compound() {
+        let start = Instant::now();
+        let mut c = Counters::new(start, Stats::default(), 4_250_000, true, true);
+        c.backoff = Some(start);
+        let sample = super::super::media::FeedbackSample {
+            pressure_bps: Some(1_250_000),
+            received: 10,
+            lost: 5,
+            ..Default::default()
+        };
+        let now = start + Duration::from_millis(30);
+        assert_eq!(c.feedback_budget(now, &sample, true), Some(1_000_000));
+        c.budget = 1_000_000;
+        assert_eq!(c.feedback_budget(now, &sample, true), None);
+    }
+
+    #[test]
     fn early_finish_requires_fresh_loss_and_delay_measurements() {
         let t = Instant::now();
-        let mut c = Counters::new(t, Stats::default(), 8_000_000, false);
+        let mut c = Counters::new(t, Stats::default(), 8_000_000, false, false);
         c.queue.observe(t, 9.);
         let t = t + Duration::from_secs(1);
         c.queue.observe(t, 10.);
@@ -366,10 +510,23 @@ mod tests {
     }
 
     #[test]
+    fn z1_pacer_includes_parity_but_excludes_stereo() {
+        let now = Instant::now();
+        let mut c = Counters::new(now, Stats::default(), 8_000_000, true, true);
+        for mode in [Protection::Off, Protection::Reference, Protection::Strong] {
+            c.rates = MediaRates::new(c.budget, true, mode, true);
+            c.protection = mode;
+            assert_eq!(c.pacing_rate(now, 60, 8192, true), 7_680_000);
+            assert_eq!(c.pacing_rate(now, 60, 8192, false), c.rates.video);
+        }
+        assert!(c.rates.repair >= 2 * (crate::z1::MTU as u32 + 48) * 8 * 60);
+    }
+
+    #[test]
     fn sender_intervals_distinguish_no_packets_no_stamp_and_no_pacing() {
         use super::super::transport::{CompletedFrame, Pacer};
         let now = Instant::now();
-        let mut counts = Counters::new(now, Stats::default(), 8_000_000, false);
+        let mut counts = Counters::new(now, Stats::default(), 8_000_000, false, false);
         let mut sent = SentFrame {
             end_of_picture: true,
             packets: 0,

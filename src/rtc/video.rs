@@ -1,7 +1,6 @@
 //! H.264 non-interleaved mode (RFC 6184) and single-stream HEVC (RFC 7798).
 //! A gap may hold later packets for one video frame at 60 Hz. Only complete
 //! access units reach the native decoder. Reference loss requires a random-access picture.
-#[cfg(all(feature = "qa", target_os = "macos"))]
 pub(crate) mod udp;
 
 use super::payload::hevc_kind;
@@ -22,7 +21,7 @@ const REORDER_PACKETS: usize = 128;
 // 16 ms deadline for one feedback/repair trip. In-order media never waits.
 const NACK_DELAY: Duration = Duration::from_millis(1);
 // A single damaged or unterminated access unit must not grow without bound.
-const MAX_AU: usize = 16 * 1024 * 1024;
+const MAX_AU: usize = crate::z1::MAX_AU;
 
 pub(super) trait Output {
     fn unit(
@@ -515,7 +514,7 @@ impl Unit {
         }
     }
 
-    fn emit(&mut self, timestamp: u32, elapsed: Duration, output: &mut impl Output) {
+    fn emit(&mut self, timestamp: u32, elapsed: Duration, output: &mut impl Output) -> bool {
         let random_access = match (self.codec, self.picture) {
             (VideoCodec::H264, Some(5)) => {
                 self.synced = true;
@@ -540,7 +539,9 @@ impl Unit {
                 self.picture.is_some(),
                 random_access,
             );
+            return self.picture.is_some();
         }
+        false
     }
 
     fn nal(&mut self, nal: &[u8]) -> bool {

@@ -6,6 +6,7 @@ mod control;
 mod media;
 mod stream_stats;
 mod transport;
+mod z1;
 
 use self::{
     bitrate::initial_bitrate,
@@ -356,7 +357,7 @@ async fn serve(
             Transport::new(
                 tx,
                 shared.stop.clone(),
-                input,
+                input.clone(),
                 Some(options.bind.ip()),
                 options.system_audio,
                 hevc_available,
@@ -364,11 +365,9 @@ async fn serve(
             .await?,
         );
         let rtc = rtc.as_mut().unwrap();
-        #[cfg(all(feature = "qa", target_os = "macos"))]
-        if pairing.is_none() && options.bind.ip().is_loopback() {
-            rtc.udp = crate::rtc::udp::take_sender();
-        }
-        let offer = rtc.offer(id).await?;
+        let keys = crate::z1::KeyPair::new();
+        let mut offer = rtc.offer(id).await?;
+        offer.z1 = keys.as_ref().map(|k| k.public);
         let identity = if let Some((identity, previews)) = pairing {
             let dir = crate::address_book::directory()?;
             Some(
@@ -430,6 +429,9 @@ async fn serve(
         })
         .await
         .map_err(|_| "The client could not establish a UDP connection to the host.")??;
+        if let (Some(keys), Some(public), Some(route)) = (keys, answer.z1, binding.z1.take()) {
+            rtc.start_z1(route, keys, public, id, input).await;
+        }
         shared.note("Starting capture of the selected source…".into());
         let rates = bitrate::MediaRates::new(
             initial_bitrate(
@@ -439,6 +441,7 @@ async fn serve(
             ),
             rtc.sound_stats().is_some(),
             Default::default(),
+            rtc.using_z1(),
         );
         let source = Stream::start(
             selected,
@@ -658,6 +661,7 @@ async fn stream(
         source.stats(),
         initial_bitrate(options.bitrate_mbps, Some(source.dimensions()), fps),
         rtc.sound_stats().is_some(),
+        rtc.using_z1(),
     );
     source.set_bitrate(counters.rates.video);
     let mut pacer = transport::Pacer::new(now, fps);
@@ -675,7 +679,7 @@ async fn stream(
         Duration::from_secs(1),
     );
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut feedback = time::interval(Duration::from_millis(100));
+    let mut feedback = time::interval(Duration::from_millis(if rtc.using_z1() { 25 } else { 100 }));
     feedback.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut presented_source = false;
     let mut keyframes = KeyframeRequests::new(now);
@@ -686,6 +690,7 @@ async fn stream(
             _ = rtc.keyframe_requested() => Update::RtcpKeyframe,
             _ = async { time::sleep_until(keyframes.next_allowed.into()).await }, if keyframes.pending != 0 => Update::KeyframeDue,
             _ = feedback.tick() => Update::Feedback,
+            _ = rtc.pressure() => Update::Feedback,
             _ = shared.input_failed.notified() => Update::InputFailed,
             frame = source.next_frame(), if !busy => Update::Frame(frame?),
             // The branch expression is evaluated even when disabled, so unwrap lazily.
@@ -698,6 +703,9 @@ async fn stream(
                 None => return Ok(()),
             },
         };
+        if !busy && rtc.fallback_if_needed().await? {
+            source.request_keyframe();
+        }
         let mut input_error = Ok(());
         let mut repair = None;
         let mut ready_for_input = false;
@@ -720,6 +728,7 @@ async fn stream(
                 let seq = counters.ping(now);
                 let (mut row, capture) = counters.sample(&source, options, fps, rtc, now).await;
                 row["controlStatus"] = json!(status);
+                row["transport"] = json!(if rtc.using_z1() { "Z1" } else { "WebRTC" });
                 rtc.try_send(json!({
                     "type": "ping",
                     "seq": seq,
@@ -767,19 +776,16 @@ async fn stream(
             }
             Update::Frame(frame) => {
                 let now = Instant::now();
+                let pace = counters.pacing_rate(now, fps, frame.annex_b.len(), rtc.using_z1());
                 pacer.prepare(
                     now,
                     fps,
-                    counters.rates.video,
+                    pace,
                     frame.annex_b.len(),
                     counters.can_finish_early(now),
                     counters.burst_rate(now),
                 );
-                sending = Some(Sending(rtc.send_frame(
-                    frame,
-                    pacer,
-                    counters.rates.video,
-                )?));
+                sending = Some(Sending(rtc.send_frame(frame, pacer, pace)?));
             }
             Update::Sent(sent) => {
                 sending = None;
@@ -819,7 +825,7 @@ async fn stream(
                             .renew(grant, seq, source.control_geometry());
                     rtc.try_send(json!({"type": "pong", "seq": seq})).await?;
                 }
-                Message::Pong { seq } => counters.pong(seq, Instant::now()),
+                Message::Pong { seq } => counters.pong(seq, Instant::now(), rtc.z1_rtt_ms()),
                 Message::Input { .. }
                 | Message::MotionBegin { .. }
                 | Message::Motion { .. }
@@ -832,6 +838,7 @@ async fn stream(
                     }
                     repair = Some(KeyframePath::Control);
                 }
+                Message::Z1Fallback => rtc.stop_z1(),
                 Message::Bye => return Ok(()),
             },
             Update::Local(Command::Control(true, revision)) if presented_source => {

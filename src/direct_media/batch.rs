@@ -5,9 +5,9 @@ use std::{io, net::SocketAddr};
 use tokio::{io::Interest, net::UdpSocket};
 
 pub(super) const MAX_DATAGRAM: usize = u16::MAX as usize;
-const LIMIT: usize = 8;
+pub(crate) const LIMIT: usize = 8;
 
-pub(super) fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     #[cfg(feature = "qa")]
     if std::env::var_os("ZET_QA_NO_UDP_BATCH").is_some() {
         return false;
@@ -51,20 +51,7 @@ pub(super) async fn forward(
             break;
         }
     }
-    let mut sent = 0;
-    if count > 1 {
-        match public
-            .async_io(Interest::WRITABLE, || {
-                send(public, dest, &buf[..end], &sizes[..count])
-            })
-            .await
-        {
-            Ok(n) => sent = n,
-            Err(e) if packet_error(&e) => {}
-            // Some kernels and drivers do not implement batched sends.
-            Err(_) => *enabled = false,
-        }
-    }
+    let sent = prefix(public, dest, &buf[..end], &sizes[..count], enabled).await;
     // A partial send acknowledges a prefix. Never repeat an accepted packet.
     let mut offset = sizes[..sent].iter().sum::<usize>();
     for &len in &sizes[sent..count] {
@@ -76,6 +63,32 @@ pub(super) async fn forward(
         offset += len;
     }
     Ok(count)
+}
+
+// Both the relay and Z1 supply complete, contiguous datagrams. The caller
+// sends only the unaccepted suffix individually on partial or unsupported I/O.
+pub(crate) async fn prefix(
+    socket: &UdpSocket,
+    dest: SocketAddr,
+    data: &[u8],
+    sizes: &[usize],
+    enabled: &mut bool,
+) -> usize {
+    if !*enabled || sizes.len() < 2 {
+        return 0;
+    }
+    debug_assert!(sizes.len() <= LIMIT);
+    match socket
+        .async_io(Interest::WRITABLE, || send(socket, dest, data, sizes))
+        .await
+    {
+        Ok(n) => n,
+        Err(e) if packet_error(&e) => 0,
+        Err(_) => {
+            *enabled = false;
+            0
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

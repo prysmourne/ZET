@@ -67,6 +67,7 @@ async fn connect(
         &pc,
         viewer,
         ClientVideo {
+            prefer_z1: env::var_os("ZET_QA_UDP_VIDEO").is_some(),
             fps: None,
             resolution: Some(StreamSize::Host),
             ..Default::default()
@@ -94,9 +95,20 @@ async fn video(session: &Session, size: (u32, u32), min_frames: u64) -> Result<u
                 size.0, size.1
             ));
         }
+        if s.stats["transport"] != expected_path() {
+            return Err("The paired viewer selected the wrong media path.".into());
+        }
         Ok(Some(frames))
     })
     .await
+}
+
+fn expected_path() -> &'static str {
+    if env::var_os("ZET_QA_UDP_VIDEO").is_some() {
+        "Z1"
+    } else {
+        "WebRTC"
+    }
 }
 
 pub(super) async fn exercise(dir: &Path) -> Result<Value, String> {
@@ -143,6 +155,6 @@ pub(super) async fn exercise(dir: &Path) -> Result<Value, String> {
         }
     }
     Ok(
-        json!({"firstFrames":a_last,"secondBeforeDisconnect":b_before,"secondAfterDisconnect":b_after}),
+        json!({"transport":expected_path(),"firstFrames":a_last,"secondBeforeDisconnect":b_before,"secondAfterDisconnect":b_after}),
     )
 }

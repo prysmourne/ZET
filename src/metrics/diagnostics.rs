@@ -19,6 +19,9 @@ pub(crate) fn display_rows(s: &Value, host: bool) -> Vec<(&'static str, String)>
     };
     let mut rows = Vec::with_capacity(22);
     rows.push(("Resolution", size));
+    if let Some(path) = s["transport"].as_str() {
+        rows.push(("Transport", path.to_owned()));
+    }
     if let Some(codec) = s["codec"].as_str() {
         rows.push((
             "Video codec",
@@ -105,7 +108,12 @@ pub(crate) fn display_rows(s: &Value, host: bool) -> Vec<(&'static str, String)>
             rows.push(("Frame Generation", status));
         }
     }
-    rows.push(("RTT", number("rttMs", "ms")));
+    if s["z1RttMs"].is_number() {
+        rows.push(("Z1 RTT", number("z1RttMs", "ms")));
+        rows.push(("Control RTT", number("rttMs", "ms")));
+    } else {
+        rows.push(("RTT", number("rttMs", "ms")));
+    }
     if host || s["hostCaptureToEncodedMs"].is_number() {
         rows.push((
             "Host capture to encode",
@@ -136,7 +144,11 @@ pub(crate) fn display_rows(s: &Value, host: bool) -> Vec<(&'static str, String)>
     }
     if host || s["hostRtpWriteMs"].is_number() {
         rows.push((
-            "Host RTP write",
+            if s["transport"] == "Z1" {
+                "Host Z1 write"
+            } else {
+                "Host RTP write"
+            },
             number(if host { "rtpWriteMs" } else { "hostRtpWriteMs" }, "ms"),
         ));
     } else if s["hostSendQueueMs"].is_number() {
@@ -156,7 +168,14 @@ pub(crate) fn display_rows(s: &Value, host: bool) -> Vec<(&'static str, String)>
         if s[tail].is_number() {
             let _ = write!(latency, " · p95 {}", number(tail, "ms"));
         }
-        rows.push(("Encoded to last RTP", latency));
+        rows.push((
+            if s["transport"] == "Z1" {
+                "Encoded to last packet"
+            } else {
+                "Encoded to last RTP"
+            },
+            latency,
+        ));
     }
     if s[wait].is_number() {
         rows.push(("Host pacer wait", number(wait, "ms")));
@@ -192,6 +211,14 @@ pub(crate) fn display_rows(s: &Value, host: bool) -> Vec<(&'static str, String)>
         _ => "Off",
     };
     rows.push(("Computer audio", audio.to_owned()));
+    if !host && s["transport"] == "Z1" {
+        if let Some(count) = s["z1AudioRecovered"].as_u64() {
+            rows.push(("Audio blocks recovered", count.to_string()));
+        }
+        if let Some(count) = s["z1MotionSent"].as_u64() {
+            rows.push(("Direct mouse updates", count.to_string()));
+        }
+    }
     if !host && let Some(count) = s["fecConfirmedPackets"].as_u64() {
         rows.push(("Recovered by FEC", count.to_string()));
     }

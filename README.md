@@ -5,6 +5,8 @@
 
 Zet streams video and stereo audio over a direct connection. Use your mouse and keyboard to play on a remote PC, or open several computers side by side in their own windows.
 
+**Z1 experimental build** · Use the build from this branch on both computers. The public 0.8.7 downloads below use WebRTC. On the viewer, **Settings → Streaming → Prefer Z1 transport (Beta)** is on by default. Change it before connecting. **Show debug info** shows the active transport in each stream.
+
 ## Download
 
 | Platform | Download | Launch |
@@ -25,11 +27,9 @@ In **Settings → Streaming** on Mac, **MetalFX Spatial** upscales the picture. 
 
 ## Build from source
 
-The beta uses Rust 1.100.0, a C/C++ toolchain and CMake. Build from the release tag with the locked dependencies.
+The beta uses Rust 1.100.0, a C/C++ toolchain and CMake. For Z1, run the following command at the root of the `codex/zet-udp` checkout.
 
 ```sh
-git clone --branch v0.8.7 https://github.com/prysmourne/ZET.git
-cd ZET
 cargo build --release --locked
 ```
 
@@ -50,17 +50,26 @@ The Windows ZIP uses the GNU Rust target and MinGW-w64. To package that target, 
 </details>
 
 <details>
-<summary>Compare experimental Z1 video on macOS</summary>
+<summary>How Z1 works and how to compare transports on macOS</summary>
 
-On the `codex/zet-udp` branch, the QA app can send synthetic H.264 or HEVC video through a pair of connected loopback UDP sockets. Z1 authenticates the frame number, part index, timestamp and total size with AES-GCM under a fresh in-process key. The regular approval, audio and input paths stay in place.
+Z1 uses the existing host UDP port. The approved session exchanges ephemeral X25519 public keys. Each direction has its own ChaCha20-Poly1305 key. A return-path check precedes media. WebRTC carries permissions and reliable control throughout the session. Older peers and paths where Z1 fails use WebRTC for media too.
+
+- Video goes straight to the decoder when a picture is complete. Short gaps can use a selective retry or parity repair. Delivery feedback controls packet pacing and the encoder budget.
+- Stereo Opus packets carry the preceding 10 ms block across isolated losses.
+- Pointer updates carry cumulative motion. A click or key event also travels over the ordered channel. The host checks the control grant and applies each event once.
+
+To compare the transports on a single Mac, run each command separately.
 
 ```sh
 cargo build --locked --release --features qa
-python3 tools/check-stream-macos.py --binary target/release/zet --output target/rtc --synthetic-motion 1920x1080 --resolution host --viewport 1920x1080 --fps 60 --bitrate 8 --codec h265
-python3 tools/check-stream-macos.py --binary target/release/zet --output target/z1 --synthetic-motion 1920x1080 --resolution host --viewport 1920x1080 --fps 60 --bitrate 8 --codec h265 --udp-video
+python3 tools/check-stream-macos.py --binary target/release/zet --output target/rtc --synthetic-motion 1920x1080 --resolution host --viewport 1920x1080 --fps 60 --bitrate 8 --codec h265 --no-vsync --audio
+python3 tools/check-stream-macos.py --binary target/release/zet --output target/z1 --synthetic-motion 1920x1080 --resolution host --viewport 1920x1080 --fps 60 --bitrate 8 --codec h265 --no-vsync --audio --udp-video
+cargo test --locked --release --features qa measure_approved_input_path -- --ignored --nocapture --test-threads=1
 ```
 
-Compare `delivery.encodedToAssembledMs` in each `result.json` after the built-in four-second warmup. These same-clock percentiles cover completed frames from encoder output to decoder submission. Check unmatched timestamps and displayed frame counts alongside latency. The Z1 path bypasses the WebRTC media bridge and pacing on loopback. It has no Internet congestion control, retransmission or external key negotiation. Production builds exclude the experiment.
+Compare `delivery.encodedToAssembledMs` in each `result.json` after the four-second warmup. These same-clock percentiles cover completed frames from encoder output to decoder submission. Check unmatched timestamps and displayed frame counts alongside latency. On a visible Metal surface, `delivery.captureToPresentMs` matches each presented original back to the same synthetic frame just before encoding. It excludes game rendering, input and physical display response. With `--audio`, `delivery.audioCaptureToPlayoutMs` runs from the uncompressed stereo block to decoded PCM at the scheduled playout time. It excludes hardware buffering. The input test stops at a mock host input handler.
+
+Use separate runs with `--quality` for luma and chroma PSNR. Add `--profile steady` to simulate 40 Mbit/s with 4 ms propagation in each direction, or `--profile transition` for 40 → 5 → 40 Mbit/s. Other profiles cover tail loss (`tail`), burst loss (`repair`), isolated sound losses (`audio`) and Z1 fallback (`blocked`, `cut`, `video-cut`).
 
 </details>
 

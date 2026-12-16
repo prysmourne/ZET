@@ -63,6 +63,11 @@ impl Baseline {
             "bufferMode":"native", "captureWidthLimit":network.capture_width_limit, "captureHeightLimit":network.capture_height_limit, "videoProfile":network.video_profile,
             "videoBitrateLimitMbps":network.video_bitrate_limit_mbps, "targetFps":network.target_fps
         });
+        sample["transport"] = json!(if network.z1_active { "Z1" } else { "WebRTC" });
+        sample["z1RttMs"] = json!(network.z1_rtt_ms);
+        sample["z1AudioRecovered"] = json!(network.z1_audio_recovered);
+        sample["z1MotionSent"] = json!(network.z1_motion_sent);
+        sample["z1BoundariesSent"] = json!(network.z1_boundaries_sent);
         #[cfg(target_os = "macos")]
         {
             // A midpoint is visible output, but it does not represent a new
@@ -237,15 +242,39 @@ impl Recording {
             windows_capture: Option<&'a Value>,
             samples: &'a [Value],
         }
+        // The last sample alone would label a Z1 session with a late
+        // fallback as WebRTC, hiding the switch in the recording header.
+        let mut paths = std::iter::once(&self.initial)
+            .chain(&self.samples)
+            .filter_map(|row| row["transport"].as_str());
+        let transport = paths.next().map(|first| {
+            if paths.any(|path| path != first) {
+                "mixed"
+            } else {
+                first
+            }
+        });
         let implementation = match (self.role, last["codec"].as_str()) {
-            ("host", Some("video/H265")) => "native-webrtc-h265",
-            ("host", _) => "native-webrtc-h264",
+            ("host", codec) => {
+                let path = match transport {
+                    Some("Z1") => "z1",
+                    Some("mixed") => "mixed",
+                    _ => "webrtc",
+                };
+                let codec = if codec == Some("video/H265") {
+                    "h265"
+                } else {
+                    "h264"
+                };
+                format!("native-{path}-{codec}")
+            }
             #[cfg(not(target_os = "macos"))]
-            ("client", Some("video/H265")) => "native-gstreamer-opengl",
-            _ => crate::player::IMPLEMENTATION,
+            ("client", Some("video/H265")) => "native-gstreamer-opengl".to_owned(),
+            _ => crate::player::IMPLEMENTATION.to_owned(),
         };
         let header = json!({
             "format":"nuvion-stats-v1", "implementation":implementation, "role":self.role,
+            "transport":transport,
             "implementationVersion":env!("CARGO_PKG_VERSION"),
             "startedAt":stamp, "durationMs":duration_ms,
             "captureWidthLimit":last["captureWidthLimit"], "captureHeightLimit":last["captureHeightLimit"],"videoProfile":last["videoProfile"],"targetFps":last["targetFps"],
@@ -439,6 +468,28 @@ mod tests {
             ),
             (Some("host"), Some("minimum"), Some(144))
         );
+    }
+
+    #[test]
+    fn recordings_identify_z1_and_preserve_fallback_on_both_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        for (start, end, path, implementation) in [
+            ("Z1", "Z1", "Z1", "native-z1-h265"),
+            ("Z1", "WebRTC", "mixed", "native-mixed-h265"),
+            ("WebRTC", "WebRTC", "WebRTC", "native-webrtc-h265"),
+        ] {
+            let first = json!({"transport":start,"codec":"video/H265"});
+            for mut recording in [Recording::host(&first, None), Recording::new(&first)] {
+                recording.sample(json!({"transport":end,"codec":"video/H265"}));
+                let file = recording.save(dir.path()).unwrap();
+                let log: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+                assert_eq!(log["transport"], path);
+                assert_eq!(log["samples"][0]["transport"], end);
+                if recording.role == "host" {
+                    assert_eq!(log["implementation"], implementation);
+                }
+            }
+        }
     }
 
     #[test]

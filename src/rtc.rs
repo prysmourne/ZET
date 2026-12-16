@@ -6,7 +6,6 @@ pub(crate) mod motion;
 pub(crate) mod opus;
 pub(crate) mod payload;
 mod video;
-#[cfg(all(feature = "qa", target_os = "macos"))]
 pub(crate) use video::udp;
 
 use crate::{
@@ -62,6 +61,11 @@ pub trait Events: Send + Sync + 'static {
 #[serde(rename_all = "camelCase")]
 pub struct RtcStats {
     pub codec: Option<VideoCodec>,
+    pub z1_active: bool,
+    pub z1_rtt_ms: Option<f64>,
+    pub z1_audio_recovered: u64,
+    pub z1_motion_sent: u64,
+    pub z1_boundaries_sent: u64,
     pub received_bytes: u64,
     pub frames_received: u64,
     pub packets_lost: u64,
@@ -159,7 +163,10 @@ struct State {
     pointer: tokio::sync::Mutex<motion::Sender>,
     motion_pending: Notify,
     ssrc: OnceLock<u32>,
+    z1: OnceLock<Arc<crate::z1::Link>>,
+    z1_fallback: AtomicBool,
     audio_started: AtomicBool,
+    audio_opened: OnceLock<bool>,
     playback: Mutex<Option<audio::Playback>>,
     repair_channel: OnceLock<Arc<RTCDataChannel>>,
     repair_active: AtomicBool,
@@ -265,7 +272,10 @@ impl Peer {
             pointer: tokio::sync::Mutex::default(),
             motion_pending: Notify::new(),
             ssrc: OnceLock::new(),
+            z1: OnceLock::new(),
+            z1_fallback: AtomicBool::new(false),
             audio_started: AtomicBool::new(false),
+            audio_opened: OnceLock::new(),
             playback: Mutex::default(),
             repair_channel: OnceLock::new(),
             repair_active: AtomicBool::new(false),
@@ -310,12 +320,17 @@ impl Peer {
         Ok((peer, answer.sdp))
     }
 
-    #[cfg(all(feature = "qa", target_os = "macos"))]
-    pub async fn read_udp(self: Arc<Self>, reader: udp::Reader, codec: VideoCodec) {
-        self.state.stats.lock().unwrap().codec = Some(codec);
+    pub async fn read_udp(self: Arc<Self>, viewer: crate::z1::Viewer, codec: VideoCodec) {
+        let _ = self.state.z1.set(viewer.link.clone());
         let mut output = Video(self.state.clone(), false);
-        if reader.run(codec, &mut output).await.is_err() {
-            self.state.end_remote("failed");
+        udp::run(viewer, codec, &mut output).await;
+        // A local receive error can leave the host sending sound to an
+        // unread socket until its probe timeout. The control path is separate.
+        let notify = !self.state.z1_fallback.load(Ordering::Acquire)
+            && self.state.z1.get().is_some_and(|p| p.active());
+        self.state.stop_z1();
+        if notify && !self.state.ended.load(Ordering::Acquire) {
+            let _ = self.state.send(json!({"type":"z1-fallback"})).await;
         }
     }
 
@@ -352,7 +367,7 @@ impl Peer {
         let id = uuid::Uuid::parse_str(grant).map_err(|e| e.to_string())?;
         let channel = self.open_motion();
         if pointer.grant != Some(id) {
-            if channel.is_none() {
+            if channel.is_none() && !self.state.z1.get().is_some_and(|path| path.active()) {
                 // Older hosts and input received before the optional channel opens.
                 if event["type"] == "key"
                     && let Some(repeat) = event.as_object_mut().and_then(|key| key.remove("repeat"))
@@ -368,22 +383,35 @@ impl Peer {
             self.state.send(pointer.begin(id)).await?;
         }
         if let Some(position) = motion::Position::read(&event) {
-            let message = if let Some(message) = pointer.update(position) {
-                message
-            } else {
+            if pointer.advance(position).is_none() {
                 // Mode change or full signed displacement: close this epoch
                 // before the next one, preserving every input unit.
                 self.state.send(pointer.end(None)).await?;
                 pointer
-                    .update(position)
-                    .expect("an empty epoch accepts one OS movement")
-            };
-            let sent = if let Some(channel) = channel
+                    .advance(position)
+                    .expect("an empty epoch accepts one OS movement");
+            }
+            let sent = if let Some(link) = self.state.z1.get()
+                && link.active()
+                && pointer.send_z1(link)
+            {
+                self.state.stats.lock().unwrap().z1_motion_sent += 1;
+                // Even a continuous 1 kHz turn gets a reliable checkpoint.
+                // A local UDP write cannot tell us whether the uplink is alive.
+                pointer
+                    .confirm_by
+                    .get_or_insert_with(|| Instant::now() + Duration::from_millis(50));
+                true
+            } else if let Some(channel) = channel
                 && channel.buffered_amount().await <= MOTION_BUFFER
-                && channel.send_text(message.to_string()).await.is_ok()
+                && channel
+                    .send_text(pointer.snapshot().to_string())
+                    .await
+                    .is_ok()
             {
                 if channel.max_retransmits().is_none() {
                     pointer.confirm_at = None;
+                    pointer.confirm_by = None;
                     return Ok(());
                 }
                 true
@@ -394,7 +422,9 @@ impl Peer {
             // instead gets a fixed deadline, even during continuous input.
             let now = Instant::now();
             let due = if sent {
-                now + MOTION_QUIET
+                pointer
+                    .confirm_by
+                    .map_or(now + MOTION_QUIET, |at| at.min(now + MOTION_QUIET))
             } else {
                 let retry = now + Duration::from_millis(4);
                 pointer.confirm_at.map_or(retry, |at| at.min(retry))
@@ -481,6 +511,7 @@ impl State {
                         && codec.clock_rate == 90_000
                         && s.ssrc.set(track.ssrc()).is_ok()
                     {
+                        s.stop_z1();
                         s.stats.lock().unwrap().codec = Some(requested);
                         let parity = repair_messages.lock().unwrap().take().unwrap();
                         tokio::spawn(s.read_video(track, parity, requested));
@@ -527,16 +558,30 @@ impl State {
         }));
     }
 
+    fn stop_z1(&self) {
+        self.z1_fallback.store(true, Ordering::Release);
+        if let Some(path) = self.z1.get() {
+            path.stop();
+            let mut stats = self.stats.lock().unwrap();
+            stats.z1_active = false;
+            stats.z1_rtt_ms = None;
+        }
+    }
+
     fn finish(&self, state: &str) -> bool {
         if self.ended.swap(true, Ordering::AcqRel) {
             return false;
         }
-        self.grant.lock().unwrap().take();
+        self.stop_z1();
+        {
+            let mut slot = self.grant.lock().unwrap();
+            slot.take();
+            self.events.grant(None);
+        }
         let audio = self.playback.lock().unwrap().take().map(|p| p.stats());
         if audio.is_some() {
             self.stats.lock().unwrap().audio = audio;
         }
-        self.events.grant(None);
         self.events.state(state);
         true
     }
@@ -570,10 +615,19 @@ impl State {
             self.end_remote("failed");
             return Err("The control channel is congested.".into());
         }
-        channel
-            .send_text(msg.to_string())
-            .await
-            .map_err(|e| e.to_string())?;
+        let text = msg.to_string();
+        // Race a short input boundary against its mandatory ordered copy.
+        // Both pass through the same grant and epoch check on the host. A
+        // missing or overtaking datagram is completed by the ordered stream.
+        if msg["type"] == "motion-end"
+            && let Some(path) = self.z1.get()
+            && path.active()
+            && text.len() + crate::z1::OVERHEAD <= crate::z1::UP_MTU
+            && path.try_send(crate::z1::BOUNDARY, text.as_bytes()).is_ok()
+        {
+            self.stats.lock().unwrap().z1_boundaries_sent += 1;
+        }
+        channel.send_text(text).await.map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -616,14 +670,20 @@ impl State {
 
     async fn message(&self, msg: Value) {
         match msg["type"].as_str() {
+            Some("z1-fallback") => self.stop_z1(),
             Some("grant") => {
                 let grant = match &msg["id"] {
                     Value::String(id) if id.len() == 36 => Some(id.to_owned()),
                     Value::Null => None,
                     _ => return,
                 };
-                *self.grant.lock().unwrap() = grant.clone();
-                self.events.grant(grant);
+                // Serialize publication with the final revoke, including a
+                // callback already in progress when the session was closed.
+                let mut slot = self.grant.lock().unwrap();
+                if !self.ended.load(Ordering::Acquire) {
+                    *slot = grant.clone();
+                    self.events.grant(grant);
+                }
             }
             Some("ping") => {
                 if let Some(seq) = msg["seq"].as_u64() {
@@ -687,6 +747,7 @@ impl State {
             }
         }
         pointer.confirm_at = None;
+        pointer.confirm_by = None;
         None
     }
 
@@ -755,22 +816,31 @@ impl State {
         });
     }
 
-    async fn read_audio(self: Arc<Self>, track: Arc<TrackRemote>) {
-        match audio::Playback::start() {
-            Ok(backend) => {
-                let mut slot = self.playback.lock().unwrap();
-                if self.ended.load(Ordering::Acquire) {
-                    return;
+    fn ensure_audio(&self) -> bool {
+        *self
+            .audio_opened
+            .get_or_init(|| match audio::Playback::start() {
+                Ok(backend) => {
+                    let mut slot = self.playback.lock().unwrap();
+                    if self.ended.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    *slot = Some(backend);
+                    true
                 }
-                *slot = Some(backend);
-            }
-            Err(error) => {
-                self.stats.lock().unwrap().audio = Some(audio::PlaybackStats {
-                    error: Some(error),
-                    ..Default::default()
-                });
-                return;
-            }
+                Err(error) => {
+                    self.stats.lock().unwrap().audio = Some(audio::PlaybackStats {
+                        error: Some(error),
+                        ..Default::default()
+                    });
+                    false
+                }
+            })
+    }
+
+    async fn read_audio(self: Arc<Self>, track: Arc<TrackRemote>) {
+        if !self.ensure_audio() {
+            return;
         }
         let mut buf = [0u8; 2048];
         while !self.ended.load(Ordering::Acquire) {
@@ -853,7 +923,7 @@ impl video::Output for Video {
         }
         if is_picture {
             #[cfg(all(feature = "qa", target_os = "macos"))]
-            udp::assembled(stamp);
+            udp::assembled(stamp, self.0.z1.get().is_some_and(|p| p.active()));
             let mut stats = self.0.stats.lock().unwrap();
             stats.frames_received += 1;
             stats.buffer_total_ms += elapsed.as_secs_f64() * 1000.;
@@ -888,7 +958,7 @@ impl video::Output for Video {
         });
     }
     fn filled_after_nack(&mut self) {
-        if self.1 {
+        if self.1 || self.0.z1.get().is_some_and(|path| path.active()) {
             self.0.stats.lock().unwrap().filled_after_nack += 1;
         }
     }

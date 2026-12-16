@@ -22,6 +22,7 @@ pub(super) struct Settings {
     pub client_fps: String,
     pub show_debug_info: bool,
     pub vsync: bool,
+    pub prefer_z1: bool,
     pub video_codec: crate::video_codec::VideoCodec,
     #[cfg(target_os = "macos")]
     pub metalfx: bool,
@@ -59,6 +60,7 @@ impl Default for Settings {
             client_fps: String::new(),
             show_debug_info: false,
             vsync: true,
+            prefer_z1: true,
             video_codec: Default::default(),
             #[cfg(target_os = "macos")]
             metalfx: false,
@@ -251,7 +253,7 @@ mod tests {
             assert_eq!(old.endpoint().unwrap(), "127.0.0.1:0".parse().unwrap());
             assert_eq!(old.resolution, Resolution::Fixed(size));
             assert!(!old.show_debug_info);
-            assert!(old.vsync && old.port_mapping);
+            assert!(old.vsync && old.port_mapping && old.prefer_z1);
             assert_eq!(old.video_codec, crate::video_codec::VideoCodec::H264);
             #[cfg(target_os = "macos")]
             assert!(!old.metalfx && old.metalfx_scale == 67 && !old.frame_generation);
@@ -306,6 +308,7 @@ mod tests {
         assert!(!p.show_debug_info);
         p.show_debug_info = true;
         p.vsync = false;
+        p.prefer_z1 = false;
         p.port_mapping = false;
         p.video_codec = crate::video_codec::VideoCodec::H265;
         #[cfg(target_os = "macos")]

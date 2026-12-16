@@ -68,6 +68,7 @@ impl Sockets {
 pub(crate) struct Binding {
     pub signaling: DirectHost,
     offer: Invitation,
+    pub(crate) z1: Option<crate::z1::Route>,
     media: MediaBridge,
     pub mapping: Option<Mapping>,
 }
@@ -116,6 +117,7 @@ impl Binding {
         };
         Ok(Self {
             signaling,
+            z1: None,
             media,
             offer,
             mapping,
@@ -150,6 +152,9 @@ impl Binding {
         let answer = Invitation::read(&code, "answer")?;
         if answer.id != self.offer.id {
             return Err("The answer belongs to a different session.".into());
+        }
+        if self.offer.z1.is_some() && answer.z1.is_some() {
+            self.z1 = self.media.prepare_z1();
         }
         let addr = self
             .media

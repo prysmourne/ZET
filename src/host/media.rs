@@ -105,6 +105,7 @@ pub(super) struct FeedbackSample {
     pub lost: u32,
     pub growth_us: Option<i64>,
     pub delivery_bps: u32,
+    pub pressure_bps: Option<u32>,
 }
 
 impl SendHistory {
@@ -284,7 +285,7 @@ impl SoundSender {
         self.stats.lock().unwrap().clone()
     }
 
-    pub fn start(&mut self, synthetic: bool) {
+    pub fn start(&mut self, synthetic: bool, path: Option<Arc<crate::z1::Link>>) {
         let track = self.track.clone();
         let feedback = self.feedback.clone();
         let stats = self.stats.clone();
@@ -294,9 +295,14 @@ impl SoundSender {
                 let sequence = new_random_sequencer();
                 let offset = getrandom::u32().map_err(|e| e.to_string())?;
                 let mut previous: Option<u32> = None;
+                let mut sound = crate::z1::sound::Sender::default();
                 while let Some(block) = capture.recv().await {
                     let block = block?;
                     let timestamp = block.timestamp.wrapping_add(offset);
+                    #[cfg(all(feature = "qa", target_os = "macos"))]
+                    if synthetic {
+                        crate::rtc::udp::audio_captured(timestamp, block.captured);
+                    }
                     let packet = Packet {
                         header: Header {
                             version: 2,
@@ -310,11 +316,24 @@ impl SoundSender {
                         },
                         payload: block.payload.into(),
                     };
-                    let stamp = feedback.stamp(packet.payload.len());
-                    track
-                        .write_rtp_with_extensions(&packet, &[stamp])
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let sent = if let Some(link) = path.as_ref().filter(|link| link.active()) {
+                        match sound.send(link, &packet).await {
+                            Ok(()) => true,
+                            Err(_) => {
+                                link.stop();
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if !sent {
+                        let stamp = feedback.stamp(packet.payload.len());
+                        track
+                            .write_rtp_with_extensions(&packet, &[stamp])
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
                     previous = Some(timestamp);
                     let mut s = stats.lock().unwrap();
                     s.state = "streaming";

@@ -56,6 +56,15 @@ impl Jitter {
         self.decoder.reset_state().expect("valid Opus decoder");
     }
 
+    // After a short interruption the first block may already be late.
+    // Resume on the original clock rather than buffering it for another
+    // 20 ms. A discontinuity beyond the jitter horizon starts a new clock.
+    pub fn resume_after(&self) -> Option<std::time::Duration> {
+        let ticks = self.next?.wrapping_sub(self.played_until?);
+        (ticks <= HORIZON as u32)
+            .then(|| std::time::Duration::from_secs_f64(f64::from(ticks) / f64::from(RATE)))
+    }
+
     pub fn take_drops(&mut self) -> u64 {
         std::mem::take(&mut self.dropped)
     }
@@ -110,7 +119,11 @@ impl Jitter {
             {
                 let packet = self.queued.swap_remove(index);
                 match self.decoder.decode(&packet.payload, &mut self.pcm, false) {
-                    Ok(count) => self.remaining = 0..count * CHANNELS as usize,
+                    Ok(count) => {
+                        self.remaining = 0..count * CHANNELS as usize;
+                        #[cfg(all(feature = "qa", target_os = "macos"))]
+                        crate::rtc::udp::audio_played(stamp);
+                    }
                     Err(_) => self.dropped += 1,
                 }
             }
@@ -227,6 +240,25 @@ mod tests {
         }
         assert!(!j.push(packet(480, short(&mut enc))));
         assert!(j.push(packet(RATE * 5, short(&mut enc))));
+    }
+
+    #[test]
+    fn short_underflow_recovers_the_playout_clock_across_timestamp_wrap() {
+        let mut j = Jitter::new().unwrap();
+        let data = encoder()
+            .unwrap()
+            .encode_vec(&test_tone(), PACKET_BYTES)
+            .unwrap();
+        let start = u32::MAX - FRAMES as u32;
+        j.push(packet(start, data.clone()));
+        assert_eq!(j.resume_after(), None);
+        let mut pcm = [0; SAMPLES];
+        while j.render(&mut pcm).unwrap().active {}
+        assert!(j.push(packet(start.wrapping_add(6 * FRAMES as u32), data.clone())));
+        assert_eq!(j.resume_after(), Some(super::super::PERIOD));
+        j.clear();
+        assert!(j.push(packet(RATE, data)));
+        assert_eq!(j.resume_after(), None);
     }
 
     #[test]

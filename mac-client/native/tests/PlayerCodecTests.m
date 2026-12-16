@@ -123,6 +123,7 @@ static void runCodec(bool hevc) {
     stats = present(player, video, &ts, fx ? NuvFXActive : NuvFXUnavailable, 800, 450);
     uint64_t active = stats.render_revision;
     CHECK(!layer.displaySyncEnabled);
+    CHECK(!layer.presentsWithTransaction);
     CHECK(active == present(player, video, &ts, fx ? NuvFXActive : NuvFXUnavailable, 800, 450).render_revision);
     NSData *smaller = keyframe(hevc, 320, 180);
     stats = present(player, smaller, &ts, fx ? NuvFXActive : NuvFXUnavailable, 800, 450);
@@ -145,6 +146,7 @@ static void runCodec(bool hevc) {
     nuv_player_set_vsync(player, true);
     present(player, video, &ts, fx ? NuvFXActive : NuvFXUnavailable, 800, 450);
     CHECK(layer.displaySyncEnabled);
+    CHECK(layer.presentsWithTransaction);
     [window setContentSize:NSMakeSize(640/scale, 360/scale)];
     present(player, video, &ts, fx ? NuvFXNoUpscale : NuvFXUnavailable, 640, 360);
     [window setContentSize:NSMakeSize(480/scale, 360/scale)];
@@ -175,6 +177,7 @@ static void runCodec(bool hevc) {
         CHECK(stats.generation.width == 640 && stats.generation.height == 360 && !stats.generation.error);
         CHECK(stats.generation.state == NuvGenActive && stats.generation.presented > beforeResize + 1);
         CHECK(layer.maximumDrawableCount == 3);
+        CHECK(!layer.presentsWithTransaction);
         // A 240 FPS source cannot benefit from interpolation on this display.
         for (int i = 0; i < 4; i++) {
             stats = presentAtRate(player, video, &ts, fx ? NuvFXActive : NuvFXUnavailable, 800, 450, 375);
@@ -183,6 +186,7 @@ static void runCodec(bool hevc) {
         nuv_player_set_frame_generation(player, false);
         stats = present(player, video, &ts, fx ? NuvFXActive : NuvFXUnavailable, 800, 450);
         CHECK(stats.generation.state == NuvGenOff && layer.maximumDrawableCount == 2);
+        CHECK(layer.presentsWithTransaction);
     } else {
         stats = present(player, replacement, &ts, NuvFXOff, 480, 360);
         CHECK(stats.generation.state == NuvGenUnavailable);

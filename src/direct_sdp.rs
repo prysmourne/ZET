@@ -14,7 +14,10 @@ pub(crate) const MAX_CODE: usize = 128 * 1024;
 pub(crate) struct ClientVideo {
     #[serde(rename = "maxFps", skip_serializing_if = "Option::is_none")]
     pub fps: Option<u16>,
-    // The negotiated codec travels in SDP. This preference belongs to the local viewer.
+    // Local preferences only. The answer carries the negotiated codec in
+    // SDP and includes an ephemeral key only when both sides support Z1.
+    #[serde(skip)]
+    pub prefer_z1: bool,
     #[serde(skip)]
     pub codec: crate::video_codec::VideoCodec,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,6 +43,8 @@ pub(crate) struct Invitation {
     #[serde(rename = "type")]
     kind: String,
     sdp: String,
+    #[serde(rename = "z1v1", default, skip_serializing_if = "Option::is_none")]
+    pub(crate) z1: Option<[u8; 32]>,
     #[serde(flatten)]
     pub(crate) video: ClientVideo,
 }
@@ -48,6 +53,7 @@ impl Invitation {
     pub(crate) fn new(id: Uuid, kind: &str, sdp: String, video: ClientVideo) -> Self {
         Self {
             version: 1,
+            z1: None,
             id,
             kind: kind.to_owned(),
             sdp,
@@ -177,6 +183,7 @@ mod tests {
     fn candidates_are_replaced_without_changing_keys_or_reactivating_rejected_media() {
         let desc = Invitation {
             version: 1,
+            z1: None,
             id: Uuid::new_v4(),
             kind: "offer".into(),
             video: ClientVideo::default(),
@@ -211,10 +218,30 @@ mod tests {
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json).unwrap())
         };
         let parsed = Invitation::read(&answer(165), "answer").unwrap();
+        assert!(parsed.z1.is_none());
         let routed = parsed.routed("127.0.0.1:5555".parse().unwrap());
         assert_eq!(routed.video.fps, Some(165));
         assert_eq!(routed.video.resolution, None);
         assert!(Invitation::read(&answer(241), "answer").is_err());
+    }
+
+    #[test]
+    fn z1_preference_is_local_and_only_explicit_capability_travels() {
+        let video = ClientVideo {
+            prefer_z1: true,
+            ..Default::default()
+        };
+        let mut offer = Invitation::new(Uuid::new_v4(), "offer", String::new(), video);
+        let legacy = serde_json::to_value(&offer).unwrap();
+        assert!(legacy.get("z1v1").is_none());
+        assert!(legacy.get("prefer_z1").is_none());
+        offer.z1 = Some([7; 32]);
+        let mut value = serde_json::to_value(offer).unwrap();
+        let other: Invitation = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(other.z1, Some([7; 32]));
+        assert!(!other.video.prefer_z1);
+        value["z1v1"] = serde_json::json!([7]);
+        assert!(serde_json::from_value::<Invitation>(value).is_err());
     }
 
     #[test]

@@ -392,15 +392,27 @@ impl Session {
             )
             .await
             .map_err(|_| "WebRTC negotiation timed out.".to_owned())??;
-            let answer = Invitation::new(offer.id, "answer", sdp, video).encoded()?;
-            Ok((player, peer, answer))
+            let mut answer = Invitation::new(offer.id, "answer", sdp, video);
+            let viewer = if video.prefer_z1
+                && let Some(key) = offer.z1
+            {
+                crate::z1::Viewer::prepare(address, key, offer.id)
+                    .await
+                    .map(|(public, viewer)| {
+                        answer.z1 = Some(public);
+                        viewer
+                    })
+            } else {
+                None
+            };
+            Ok((player, peer, answer.encoded()?, viewer))
         };
         let negotiated = tokio::select! {
             biased;
             _ = stopped(&mut stop) => None,
             result = prepare => Some(result),
         };
-        let (player, peer, answer) = match negotiated {
+        let (player, peer, answer, viewer) = match negotiated {
             Some(Ok(ready)) => ready,
             failure => {
                 // Release this viewer's offer immediately so another codec can be tried.
@@ -415,12 +427,8 @@ impl Session {
         let peer = Arc::new(peer);
         let mut input = tokio::task::JoinSet::new();
         input.spawn(self.clone().forward(peer.clone(), events));
-        #[cfg(all(feature = "qa", target_os = "macos"))]
-        if identity.is_none()
-            && address.ip().is_loopback()
-            && let Some(reader) = crate::rtc::udp::take_reader()
-        {
-            input.spawn(peer.clone().read_udp(reader, video.codec));
+        if let Some(viewer) = viewer {
+            input.spawn(peer.clone().read_udp(viewer, video.codec));
         }
         let mut answer_error = tokio::select! {
             _=stopped(&mut stop)=>None,

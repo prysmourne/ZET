@@ -1,462 +1,370 @@
-//! Z1 is a frame-oriented video experiment. Only the single-process synthetic QA
-//! fixture creates endpoints. ICE, owner approval, control and audio stay in place.
-//! No external addressing, key exchange or Internet congestion policy is implied.
-use super::{MAX_AU, Output, REORDER, Unit, VideoCodec};
-use crate::{capture::Frame, direct_media::bind_udp};
-use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use serde_json::{Value, json};
+//! Direct authenticated viewer. The connected socket accepts packets only from
+//! the endpoint approved in signaling. Only a verified challenge enables motion.
+mod assembly;
+#[cfg(all(feature = "qa", target_os = "macos"))]
+mod trial;
+#[cfg(all(feature = "qa", target_os = "macos"))]
+pub(crate) use trial::{assembled, audio_captured, audio_played, encoded, report, setup};
+
+use super::{Output, Unit, VideoCodec};
+use crate::{
+    rtc::Video,
+    z1::{self, Link, MTU, Part, Viewer},
+};
+use assembly::Assembly;
 use std::{
-    collections::HashMap,
-    io,
-    net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex, OnceLock, atomic::Ordering},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
-use tokio::net::UdpSocket;
+use tokio::time;
 
-// Network byte order. "Z1" | frame u32 | part u16 | timestamp90k u32 | bytes u32.
-// The full frame length in every authenticated header determines even a lost tail.
-const MTU: usize = 1200;
-const HEADER: usize = 16;
-const TAG: usize = 16;
-const PAYLOAD: usize = MTU - HEADER - TAG;
-const _: () = assert!(MAX_AU.div_ceil(PAYLOAD) <= u16::MAX as usize);
+const REPORT: Duration = Duration::from_millis(25);
+const PROBE: Duration = Duration::from_millis(60);
 
-struct Endpoint {
-    socket: UdpSocket,
-    key: LessSafeKey,
+// A 25 ms report period can be longer than the time it takes a newly
+// constrained uplink to fill a router queue. Measure only consecutive
+// full-size datagrams from the same burst. A single delayed read, a gap
+// between pictures or an intentional pacing interval cannot trigger a cut.
+#[derive(Default)]
+struct Train {
+    count: u32,
+    elapsed_us: u32,
+    growth_us: u32,
+    reported: Option<(Instant, u32)>,
 }
 
-pub(crate) struct Sender {
-    endpoint: Arc<Endpoint>,
-    origin: Option<Instant>,
-    id: u32,
-}
-pub(crate) struct Reader(Endpoint);
-
-async fn pair() -> io::Result<(Sender, Reader)> {
-    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    let tx = bind_udp(local)?;
-    let rx = bind_udp(local)?;
-    tx.connect(rx.local_addr()?).await?;
-    rx.connect(tx.local_addr()?).await?;
-    let mut secret = [0; 16];
-    getrandom::fill(&mut secret).map_err(|_| io::Error::other("Missing Z1 session entropy"))?;
-    let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &secret).unwrap());
-    let sender = Sender {
-        endpoint: Arc::new(Endpoint {
-            socket: tx,
-            key: key.clone(),
-        }),
-        origin: None,
-        id: 0,
-    };
-    Ok((sender, Reader(Endpoint { socket: rx, key })))
-}
-
-// A fresh key is used for each socket pair, in one direction only. Frame IDs
-// never wrap and the sender seals each part just once, even across WouldBlock.
-fn nonce(header: &[u8]) -> Nonce {
-    let mut nonce = [0; 12];
-    nonce[..6].copy_from_slice(&header[2..8]);
-    Nonce::assume_unique_for_key(nonce)
-}
-
-fn seal(
-    key: &LessSafeKey,
-    id: u32,
-    stamp: u32,
-    size: usize,
-    part: u16,
-    payload: &[u8],
-    packet: &mut [u8; MTU],
-) -> Result<usize, String> {
-    let (header, body) = packet.split_at_mut(HEADER);
-    header[..2].copy_from_slice(b"Z1");
-    header[2..6].copy_from_slice(&id.to_be_bytes());
-    header[6..8].copy_from_slice(&part.to_be_bytes());
-    header[8..12].copy_from_slice(&stamp.to_be_bytes());
-    header[12..].copy_from_slice(&(size as u32).to_be_bytes());
-    let (ciphertext, tail) = body.split_at_mut(payload.len());
-    ciphertext.copy_from_slice(payload);
-    let tag = key
-        .seal_in_place_separate_tag(nonce(header), Aad::from(header as &[u8]), ciphertext)
-        .map_err(|_| "Z1 encryption failed")?;
-    tail[..TAG].copy_from_slice(tag.as_ref());
-    Ok(HEADER + payload.len() + TAG)
-}
-
-impl Sender {
-    pub(crate) fn frame(
-        &mut self,
-        frame: Frame,
-    ) -> Result<impl Future<Output = Result<u64, String>> + Send + use<>, String> {
-        let size = frame.annex_b.len();
-        if !(1..=MAX_AU).contains(&size) {
-            return Err("Invalid Z1 frame length".into());
+impl Train {
+    fn observe(&mut self, now: Instant, delta: u32, elapsed: Duration) -> Option<u32> {
+        let us = elapsed.as_micros().min(u128::from(u32::MAX)) as u32;
+        if delta > 1_000 || us < delta + 750 || us > 40_000 {
+            self.reset();
+            return None;
         }
-        let start = *self.origin.get_or_insert(frame.captured_at);
-        let stamp = (frame
-            .captured_at
-            .saturating_duration_since(start)
-            .as_nanos()
-            * 90_000
-            / 1_000_000_000) as u32;
-        self.id = self.id.checked_add(1).ok_or("Z1 session exhausted")?;
-        let id = self.id;
-        let endpoint = self.endpoint.clone();
-        encoded(stamp, frame.encoded_at);
-        Ok(async move {
-            let mut packet = [0; MTU];
-            for (part, bytes) in frame.annex_b.chunks(PAYLOAD).enumerate() {
-                let n = seal(
-                    &endpoint.key,
-                    id,
-                    stamp,
-                    size,
-                    part as u16,
-                    bytes,
-                    &mut packet,
-                )?;
-                let written = endpoint
-                    .socket
-                    .send(&packet[..n])
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if written != n {
-                    return Err("Short Z1 datagram".into());
-                }
-            }
-            Ok(size.div_ceil(PAYLOAD) as u64)
-        })
+        self.count += 1;
+        self.elapsed_us += us;
+        self.growth_us += us - delta;
+        if self.count < 2 || self.growth_us < 6_000 {
+            return None;
+        }
+        let rate = u64::from(self.count) * MTU as u64 * 8_000_000 / u64::from(self.elapsed_us);
+        self.reset();
+        if self.reported.is_some_and(|(at, previous)| {
+            now.duration_since(at) < Duration::from_millis(100) && rate * 2 >= u64::from(previous)
+        }) {
+            return None;
+        }
+        self.reported = Some((now, rate as u32));
+        Some(rate as u32)
+    }
+
+    fn reset(&mut self) {
+        self.count = 0;
+        self.elapsed_us = 0;
+        self.growth_us = 0;
     }
 }
 
 #[derive(Default)]
-struct Assembly {
-    id: u32,
-    stamp: u32,
-    first: Option<Instant>,
-    seen: Vec<bool>,
-    missing: usize,
-    bytes: Vec<u8>,
-    unit: Unit,
+struct Delivery {
+    train: Train,
+    received: u32,
+    lost: u32,
+    last: Option<(Part, Instant)>,
+    pairs: [Option<(Instant, u32)>; 3],
+    growth_us: Option<i64>,
+    burst_bytes: u64,
+    burst_us: u64,
 }
 
-impl Assembly {
-    fn expire(&mut self, out: &mut impl Output) {
-        if self.first.take().is_some() {
-            out.loss(self.missing as u16);
-            self.unit.synced = false;
-            out.recover();
-        }
-    }
-
-    fn push(
-        &mut self,
-        key: &LessSafeKey,
-        packet: &mut [u8],
-        now: Instant,
-        out: &mut impl Output,
-    ) -> usize {
-        if self.first.is_some_and(|first| now >= first + REORDER) {
-            self.expire(out);
-        }
-        if !(HEADER + TAG + 1..=MTU).contains(&packet.len()) || &packet[..2] != b"Z1" {
-            return 0;
-        }
-        let (header, body) = packet.split_at_mut(HEADER);
-        let id = u32::from_be_bytes(header[2..6].try_into().unwrap());
-        let part = u16::from_be_bytes(header[6..8].try_into().unwrap()) as usize;
-        let stamp = u32::from_be_bytes(header[8..12].try_into().unwrap());
-        let size = u32::from_be_bytes(header[12..16].try_into().unwrap()) as usize;
-        let offset = part * PAYLOAD;
-        if id < self.id
-            || (id == self.id
-                && (self.first.is_none()
-                    || self.stamp != stamp
-                    || self.bytes.len() != size
-                    || self.seen.get(part) != Some(&false)))
-            || size > MAX_AU
-            || offset >= size
-            || body.len() != TAG + (size - offset).min(PAYLOAD)
-        {
-            return 0;
-        }
-        let Ok(payload) = key.open_in_place(nonce(header), Aad::from(header as &[u8]), body) else {
-            return 0;
-        };
-        if id != self.id {
-            // Newer frames supersede incomplete pictures. Never forward a delta
-            // from a broken reference chain, even if a whole frame disappeared.
-            self.expire(out);
-            if id - self.id > 1 {
-                self.unit.synced = false;
-                out.recover();
+impl Delivery {
+    fn packet(&mut self, part: Part, size: usize, now: Instant) -> Option<u32> {
+        self.received += 1;
+        let mut pressure = None;
+        if let Some((previous, at)) = self.last {
+            if (part.frame, part.index) <= (previous.frame, previous.index) {
+                return None;
             }
-            self.id = id;
-            self.stamp = stamp;
-            self.first = Some(now);
-            self.missing = size.div_ceil(PAYLOAD);
-            self.seen.clear();
-            self.seen.resize(self.missing, false);
-            self.bytes.resize(size, 0);
-        }
-        self.bytes[offset..offset + payload.len()].copy_from_slice(payload);
-        self.seen[part] = true;
-        self.missing -= 1;
-        if self.missing == 0 {
-            self.complete(out);
-        }
-        payload.len()
-    }
-
-    fn complete(&mut self, out: &mut impl Output) {
-        let first = self.first.take().unwrap();
-        self.unit.bytes.clear();
-        self.unit.picture = None;
-        // capture/macos.rs writes exactly four bytes for every Annex B start code.
-        // Reuse the production NAL validation and random-access rules.
-        let mut starts = memchr::memmem::find_iter(&self.bytes, &[0, 0, 0, 1]);
-        let mut start = 4;
-        let valid = starts.next() == Some(0)
-            && starts.chain([self.bytes.len()]).all(|end| {
-                let nal = &self.bytes[start..end];
-                start = end + 4;
-                self.unit.nal(nal)
-            });
-        if valid {
-            self.unit.emit(self.stamp, first.elapsed(), out);
-        } else {
-            self.unit.synced = false;
-            out.recover();
-        }
-    }
-}
-
-impl Reader {
-    pub(in crate::rtc) async fn run(
-        self,
-        codec: VideoCodec,
-        out: &mut super::super::Video,
-    ) -> io::Result<()> {
-        let mut assembly = Assembly::default();
-        assembly.unit.codec = codec;
-        let mut packet = [0; MTU + 1];
-        while !out.0.ended.load(Ordering::Acquire) {
-            let receive = self.0.socket.recv(&mut packet);
-            let length = if let Some(first) = assembly.first {
-                let deadline = first + REORDER;
-                match tokio::time::timeout_at(deadline.into(), receive).await {
-                    Ok(n) => n?,
-                    Err(_) => {
-                        assembly.expire(out);
-                        continue;
-                    }
+            let delta = part.sent_us.wrapping_sub(previous.sent_us);
+            let elapsed = now.duration_since(at);
+            // Subtract elapsed intervals only. Peer clocks need no synchronization.
+            if delta < 300_000 && elapsed < Duration::from_millis(300) {
+                *self.growth_us.get_or_insert(0) += elapsed.as_micros() as i64 - i64::from(delta);
+            }
+            // Reading a batch from the kernel is not evidence that the path
+            // exceeds the sender's own rate. Ignore paced gaps and reordering.
+            let consecutive =
+                previous.frame == part.frame && previous.index + 1 == part.index && delta <= 1_000;
+            if consecutive && size == z1::PART {
+                pressure = self.train.observe(now, delta, elapsed);
+                if previous.group == z1::PACED_CONTINUATION {
+                    // A coalesced read is not proof of unlimited capacity.
+                    let micros = elapsed.as_micros().clamp(1_000, u128::from(u32::MAX));
+                    let rate = (z1::PART as u128 * 8_000_000 / micros) as u32;
+                    self.pairs.rotate_right(1);
+                    self.pairs[0] = Some((now, rate));
                 }
             } else {
-                receive.await?
-            };
-            let now = Instant::now();
-            let accepted = assembly.push(&self.0.key, &mut packet[..length], now, out);
-            if accepted != 0 {
-                out.0.stats.lock().unwrap().received_bytes += accepted as u64;
+                self.train.reset();
+            }
+            if consecutive {
+                self.burst_bytes += size as u64;
+                self.burst_us += (elapsed.as_micros() as u64).max(u64::from(delta));
             }
         }
-        Ok(())
+        self.last = Some((part, now));
+        pressure
     }
-}
 
-// Both endpoints of the approved synthetic fixture run in this process. A
-// one-shot handoff keeps the key out of signaling and makes the clocks comparable.
-struct Trial {
-    udp: bool,
-    sender: Option<Sender>,
-    reader: Option<Reader>,
-    start: Option<Instant>,
-    pending: HashMap<u32, Instant>,
-    samples: Vec<f64>,
-}
+    fn capacity(&self) -> u32 {
+        if self.burst_bytes < 3 * z1::PART as u64 {
+            // At low rates the three samples span multiple 25 ms reports.
+            // Trust only their slowest result, and expire it promptly.
+            return match (self.last, self.pairs) {
+                (Some((_, now)), [Some((_, a)), Some((_, b)), Some((oldest, c))])
+                    if now.duration_since(oldest) < Duration::from_millis(250) =>
+                {
+                    a.min(b).min(c)
+                }
+                _ => 0,
+            };
+        }
+        (self.burst_bytes * 8_000_000 / self.burst_us.max(100)).min(1_000_000_000) as u32
+    }
 
-static TRIAL: OnceLock<Mutex<Trial>> = OnceLock::new();
-
-pub(crate) async fn setup(udp: bool) -> Result<(), String> {
-    let (sender, reader) = if udp {
-        let (sender, reader) = pair().await.map_err(|e| e.to_string())?;
-        (Some(sender), Some(reader))
-    } else {
-        (None, None)
-    };
-    TRIAL
-        .set(Mutex::new(Trial {
-            udp,
-            sender,
-            reader,
-            start: None,
-            pending: HashMap::new(),
-            samples: Vec::new(),
-        }))
-        .map_err(|_| "Only one QA trial per process is supported".into())
-}
-
-pub(crate) fn take_sender() -> Option<Sender> {
-    TRIAL.get()?.lock().unwrap().sender.take()
-}
-
-pub(crate) fn take_reader() -> Option<Reader> {
-    TRIAL.get()?.lock().unwrap().reader.take()
-}
-
-pub(crate) fn encoded(stamp: u32, at: Option<Instant>) {
-    if let (Some(trial), Some(at)) = (TRIAL.get(), at) {
-        let mut trial = trial.lock().unwrap();
-        let start = *trial.start.get_or_insert(at);
-        if at.saturating_duration_since(start) >= Duration::from_secs(4) {
-            trial.pending.insert(stamp, at);
+    fn send(&mut self, link: &Link, lost: u32) {
+        self.lost = self.lost.saturating_add(lost);
+        if self.received == 0 && self.lost == 0 {
+            return;
+        }
+        let mut data = [0; 16];
+        data[..4].copy_from_slice(&self.received.to_be_bytes());
+        data[4..8].copy_from_slice(&self.lost.to_be_bytes());
+        let growth = self
+            .growth_us
+            .and_then(|n| i32::try_from(n).ok())
+            .unwrap_or(i32::MIN);
+        data[8..12].copy_from_slice(&growth.to_be_bytes());
+        data[12..].copy_from_slice(&self.capacity().to_be_bytes());
+        if link.try_send(z1::FEEDBACK, &data).is_ok() {
+            *self = Self {
+                last: self.last,
+                pairs: self.pairs,
+                train: std::mem::take(&mut self.train),
+                ..Default::default()
+            };
         }
     }
 }
 
-pub(crate) fn assembled(stamp: u32) {
-    if let Some(trial) = TRIAL.get() {
+pub(in crate::rtc) async fn run(mut viewer: Viewer, codec: VideoCodec, out: &mut Video) {
+    let path = &viewer.link;
+    let state = out.0.clone();
+    let mut assembly = Assembly::new(codec);
+    let mut delivery = Delivery::default();
+    let mut audio = z1::sound::Receiver::default();
+    let mut buf = [0; MTU + 1];
+    let mut next = Instant::now();
+    let mut connected = false;
+    let mut can_retry = true;
+    while !state.ended.load(Ordering::Acquire) && !state.z1_fallback.load(Ordering::Acquire) {
+        // A busy socket can keep try_recv ready for an entire IDR. Cooperate
+        // with the runtime so input and playout still run under sustained load.
+        tokio::task::consume_budget().await;
         let now = Instant::now();
-        let mut trial = trial.lock().unwrap();
-        if let Some(at) = trial.pending.remove(&stamp) {
-            trial
-                .samples
-                .push(now.duration_since(at).as_secs_f64() * 1000.);
+        if now >= next {
+            if connected {
+                let stats = state.stats.lock().unwrap();
+                can_retry = stats.z1_rtt_ms.or(stats.rtt_ms).is_none_or(|ms| ms < 15.);
+                drop(stats);
+                delivery.send(path, std::mem::take(&mut assembly.lost));
+                next = now + REPORT;
+            } else {
+                let _ = path.try_send(z1::HELLO, &[0; 16]);
+                next = now + PROBE;
+            }
+        }
+        let due = assembly.poll(now, out, can_retry, |frame, missing| {
+            let mut nack = [0; 4 + z1::MAX_NACK * 2];
+            nack[..4].copy_from_slice(&frame.to_be_bytes());
+            for (p, index) in nack[4..].as_chunks_mut::<2>().0.iter_mut().zip(missing) {
+                p.copy_from_slice(&index.to_be_bytes());
+            }
+            if path
+                .try_send(z1::NACK, &nack[..4 + missing.len() * 2])
+                .is_ok()
+            {
+                state.stats.lock().unwrap().nack_requested_packets += missing.len() as u64;
+                true
+            } else {
+                false
+            }
+        });
+        let deadline = due.map_or(next, |t| t.min(next));
+        let n = match path.socket.try_recv(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                match time::timeout_at(deadline.into(), path.socket.recv(&mut buf)).await {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(_)) => break,
+                    Err(_) => continue,
+                }
+            }
+            Err(_) => break,
+        };
+        let Some((kind, data)) = viewer.rx.open(&mut buf[..n]) else {
+            continue;
+        };
+        if state.z1_fallback.load(Ordering::Acquire) {
+            break;
+        }
+        if kind == z1::CHALLENGE {
+            viewer.respond(data);
+            continue;
+        }
+        if !path.active() {
+            continue;
+        }
+        if !connected {
+            connected = true;
+            let mut stats = state.stats.lock().unwrap();
+            stats.codec = Some(codec);
+            stats.z1_active = true;
+        }
+        match kind {
+            z1::PING if data.len() == 8 => {
+                let mut pong = [0; 8];
+                pong[..4].copy_from_slice(&data[..4]);
+                pong[4..].copy_from_slice(&assembly.delivered.to_be_bytes());
+                let _ = path.try_send(z1::PONG, &pong);
+                let us = u32::from_be_bytes(data[4..].try_into().unwrap());
+                if us > 0 {
+                    state.stats.lock().unwrap().z1_rtt_ms = Some(f64::from(us) / 1000.);
+                }
+            }
+            z1::OPUS => {
+                let recovered = audio.push(data, |packet| {
+                    if state.ensure_audio()
+                        && let Some(speaker) = state.playback.lock().unwrap().as_ref()
+                    {
+                        speaker.push(packet);
+                    }
+                });
+                if recovered {
+                    state.stats.lock().unwrap().z1_audio_recovered += 1;
+                }
+            }
+            z1::VIDEO | z1::LAST | z1::RESEND | z1::PARITY | z1::END => {
+                let Some((part, payload)) = Part::parse(data) else {
+                    continue;
+                };
+                let now = Instant::now();
+                if assembly.push(kind, part, payload, now, out)
+                    && !matches!(kind, z1::PARITY | z1::END)
+                {
+                    state.stats.lock().unwrap().received_bytes += payload.len() as u64;
+                    if kind != z1::RESEND
+                        && let Some(rate) = delivery.packet(part, payload.len(), now)
+                    {
+                        let _ = path.try_send(z1::PRESSURE, &rate.to_be_bytes());
+                    }
+                }
+            }
+            _ => {}
         }
     }
-}
-
-pub(crate) fn report() -> Result<Value, String> {
-    let mut trial = TRIAL.get().unwrap().lock().unwrap();
-    if trial.sender.is_some() || trial.reader.is_some() || trial.samples.is_empty() {
-        return Err("Missing synthetic transport measurements".into());
-    }
-    trial.samples.sort_unstable_by(f64::total_cmp);
-    let n = trial.samples.len();
-    let percentile = |p: usize| trial.samples[(n * p).div_ceil(100) - 1];
-    Ok(json!({
-        "path": if trial.udp {"Z1"} else {"WebRTC"},
-        "frames": n,
-        "unmatchedAtShutdown": trial.pending.len(),
-        "encodedToAssembledMs": {
-            "p50": percentile(50),
-            "p95": percentile(95),
-            "p99": percentile(99),
-        }
-    }))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::Frames;
     use super::*;
 
-    fn packets(key: &LessSafeKey, id: u32, bytes: &[u8]) -> Vec<Vec<u8>> {
-        bytes
-            .chunks(PAYLOAD)
-            .enumerate()
-            .map(|(part, data)| {
-                let mut raw = [0; MTU];
-                let n = seal(key, id, id * 1500, bytes.len(), part as u16, data, &mut raw).unwrap();
-                raw[..n].to_vec()
-            })
-            .collect()
-    }
-
-    fn key() -> LessSafeKey {
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes).unwrap();
-        LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &bytes).unwrap())
-    }
-
-    const IDR: &[u8] = &[0, 0, 0, 1, 0x65, 12];
-    const DELTA: &[u8] = &[0, 0, 0, 1, 0x41, 12];
-
     #[test]
-    fn reorder_duplicates_and_authentication() {
-        let key = key();
-        let now = Instant::now();
-        let mut out = Frames::default();
-        let mut assembly = Assembly::default();
-        let mut bytes = IDR.to_vec();
-        bytes.resize(PAYLOAD * 2 + 1, 42);
-        let mut parts = packets(&key, 1, &bytes);
-        for at in [5, 10, HEADER, MTU - 1] {
-            let mut corrupt = parts[0].clone();
-            corrupt[at] ^= 2;
-            assert_eq!(assembly.push(&key, &mut corrupt, now, &mut out), 0);
+    fn congestion_alert_requires_repeated_slow_arrivals_and_is_rate_limited() {
+        let mut train = Train::default();
+        let start = Instant::now();
+        let mut observe = |at, elapsed| {
+            train.observe(
+                start + Duration::from_millis(at),
+                5,
+                Duration::from_micros(elapsed),
+            )
+        };
+        assert_eq!(observe(0, 9_000), None);
+        assert_eq!(observe(1, 100), None);
+        for i in 1..=3 {
+            assert_eq!(observe(i * 2, 1_920), None);
         }
-        assert!(assembly.first.is_none());
-        assembly.push(&key, &mut parts[2], now, &mut out);
-        let mut duplicate = parts[1].clone();
-        assembly.push(&key, &mut parts[1], now, &mut out);
-        assert_eq!(assembly.push(&key, &mut duplicate, now, &mut out), 0);
-        assert!(out.frames.is_empty());
-        assembly.push(&key, &mut parts[0], now, &mut out);
-        let size = (bytes.len() - 4) as u32;
-        bytes[..4].copy_from_slice(&size.to_be_bytes());
-        assert_eq!(out.frames, [bytes]);
-        assert_eq!(assembly.push(&key, &mut duplicate, now, &mut out), 0);
-        assert_eq!(out.repairs, 0);
+        assert_eq!(observe(8, 1_920), Some(5_000_000));
+        assert_eq!(observe(16, 7_680), None);
+        assert_eq!(observe(24, 7_680), Some(1_250_000));
+        assert_eq!(observe(110, 7_680), None);
+        assert_eq!(observe(118, 7_680), None);
     }
 
     #[test]
-    fn late_tail_and_whole_missing_frame_require_resync() {
-        let key = key();
-        let now = Instant::now();
-        let mut out = Frames::default();
-        let mut assembly = Assembly::default();
-        assembly.push(&key, &mut packets(&key, 1, IDR)[0], now, &mut out);
-        let mut bytes = DELTA.to_vec();
-        bytes.resize(PAYLOAD + 1, 42);
-        let mut parts = packets(&key, 2, &bytes);
-        assembly.push(&key, &mut parts[0], now, &mut out);
-        let late = now + REORDER;
-        assembly.push(&key, &mut parts[1], late, &mut out);
-        assert_eq!(out.lost, 1);
-        for (id, payload) in [(3, DELTA), (4, IDR), (6, DELTA), (7, IDR)] {
-            assembly.push(&key, &mut packets(&key, id, payload)[0], late, &mut out);
+    fn sparse_probes_require_three_fresh_pairs_and_use_the_slowest() {
+        let start = Instant::now();
+        let mut delivery = Delivery::default();
+        for (frame, elapsed) in [2, 4, 1].into_iter().enumerate() {
+            let at = start + Duration::from_millis(frame as u64 * 60);
+            let mut part = Part {
+                frame: frame as _,
+                index: 0,
+                sent_us: frame as u32 * 60_000,
+                bytes: 4 * z1::PART as u32,
+                timestamp: 0,
+                group: z1::PACED_CONTINUATION,
+            };
+            delivery.packet(part, z1::PART, at);
+            part.index = 1;
+            part.sent_us += 10;
+            part.group = 0;
+            delivery.packet(part, z1::PART, at + Duration::from_millis(elapsed));
+            if frame < 2 {
+                assert_eq!(delivery.capacity(), 0);
+                // Between sparse probes the last report's byte total has expired.
+                delivery.burst_bytes = 0;
+                delivery.burst_us = 0;
+            } else {
+                assert_eq!(delivery.capacity(), z1::PART as u32 * 2_000);
+                part.index = 2;
+                part.sent_us += 140_000;
+                delivery.packet(part, z1::PART, start + Duration::from_millis(260));
+                assert_eq!(delivery.capacity(), 0);
+            }
         }
-        assert_eq!(out.frames.len(), 3);
-        assert!(out.repairs > 0);
     }
 
-    #[tokio::test]
-    async fn encrypted_hevc_over_connected_loopback() {
-        let (mut tx, rx) = pair().await.unwrap();
-        assert!(tx.endpoint.socket.peer_addr().unwrap().ip().is_loopback());
-        assert!(rx.0.socket.peer_addr().unwrap().ip().is_loopback());
-        let mut out = Frames::default();
-        let mut assembly = Assembly::default();
-        assembly.unit.codec = VideoCodec::H265;
-        let mut annex_b = vec![0, 0, 0, 1, 64, 1, 42, 0, 0, 0, 1, 38, 1, 10];
-        annex_b.resize(PAYLOAD * 2, 12);
-        let mut want = annex_b.clone();
-        want[..4].copy_from_slice(&3u32.to_be_bytes());
-        want[7..11].copy_from_slice(&((annex_b.len() - 11) as u32).to_be_bytes());
-        let n = tx
-            .frame(Frame {
-                end_of_picture: true,
-                annex_b,
-                captured_at: Instant::now(),
-                encoded_at: None,
-            })
-            .unwrap()
-            .await
-            .unwrap();
-        assert_eq!(n, 2);
-        let mut packet = [0; MTU + 1];
-        for _ in 0..n {
-            let bytes = tokio::time::timeout(Duration::from_secs(2), rx.0.socket.recv(&mut packet))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(bytes, MTU);
-            assembly.push(&rx.0.key, &mut packet[..bytes], Instant::now(), &mut out);
-        }
-        assert_eq!(out.frames, [want]);
+    #[test]
+    fn delivery_ignores_reordering_and_pacing_across_timestamp_wrap() {
+        let start = Instant::now();
+        let mut delivery = Delivery::default();
+        let mut receive = |index: u16, sent, elapsed| {
+            delivery.packet(
+                Part {
+                    frame: 4,
+                    index,
+                    sent_us: u32::MAX.wrapping_add(sent),
+                    bytes: 7 * z1::PART as u32,
+                    timestamp: 0,
+                    group: 0,
+                },
+                1_200,
+                start + Duration::from_micros(elapsed),
+            );
+        };
+        receive(0, 0, 0);
+        receive(1, 200, 1_000);
+        receive(2, 400, 2_000);
+        receive(4, 800, 4_000);
+        receive(3, 600, 4_001);
+        receive(5, 5_800, 9_000);
+        receive(6, 6_000, 9_000);
+        // Two one-ms intervals plus a batched read bounded by its 200 us
+        // send interval. The reordered pair and the 5 ms pace are excluded.
+        assert_eq!(delivery.burst_us, 2_200);
+        assert_eq!(delivery.burst_bytes, 3_600);
+        assert_eq!(delivery.capacity(), 13_090_909);
+        assert_eq!(delivery.growth_us, Some(3_000));
     }
 }

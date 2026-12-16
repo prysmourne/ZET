@@ -103,6 +103,7 @@ impl Launcher {
                 self.settings.identity(),
                 ClientVideo {
                     fps: self.settings.client_limit()?,
+                    prefer_z1: self.settings.prefer_z1,
                     codec: self.settings.video_codec,
                     // The host fixes this size for the whole session.
                     resolution: Some(

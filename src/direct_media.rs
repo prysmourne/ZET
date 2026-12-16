@@ -2,15 +2,18 @@
 //! ICE, DTLS and SRTP still terminate at the two peers. Neither endpoint is
 //! taken from a packet payload: each must send an authenticated connectivity
 //! check from the IP already identified on its side of the signalling exchange.
-mod batch;
+pub(crate) mod batch;
 
+use crate::z1;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use socket2::{Domain, Protocol, Socket, Type};
+use std::sync::Arc;
 use std::{
     io,
     net::{IpAddr, SocketAddr},
 };
+use tokio::sync::mpsc;
 use tokio::{net::UdpSocket, task::JoinHandle};
 
 type Integrity = Hmac<Sha1>;
@@ -57,7 +60,8 @@ impl IceCredentials {
 }
 
 pub struct MediaBridge {
-    public: Option<UdpSocket>,
+    public: Option<Arc<UdpSocket>>,
+    z1: Option<mpsc::Sender<z1::Incoming>>,
     public_addr: SocketAddr,
     worker: Option<JoinHandle<()>>,
 }
@@ -67,9 +71,17 @@ impl MediaBridge {
         let public = bind_udp(listen)?;
         Ok(Self {
             public_addr: public.local_addr()?,
-            public: Some(public),
+            public: Some(Arc::new(public)),
+            z1: None,
             worker: None,
         })
+    }
+
+    pub fn prepare_z1(&mut self) -> Option<z1::Route> {
+        let socket = self.public.as_ref()?.clone();
+        let (sender, inbox) = mpsc::channel(128);
+        self.z1 = Some(sender);
+        Some(z1::Route { socket, inbox })
     }
 
     pub fn public_addr(&self) -> SocketAddr {
@@ -102,8 +114,9 @@ impl MediaBridge {
         let local_path = Path::new(host_interface, &client, &host)?;
         let remote_path = Path::new(tcp_peer, &host, &client)?;
         let public = self.public.take().expect("checked above");
+        let z1 = self.z1.take();
         self.worker = Some(tokio::spawn(async move {
-            if let Err(error) = relay(local, local_path, public, remote_path).await {
+            if let Err(error) = relay(local, local_path, public, remote_path, z1).await {
                 eprintln!("Zet: the session's UDP connection failed: {error}");
             }
         }));
@@ -224,8 +237,9 @@ fn packet_error(error: &io::Error) -> bool {
 async fn relay(
     local: UdpSocket,
     mut local_path: Path,
-    public: UdpSocket,
+    public: Arc<UdpSocket>,
     mut remote_path: Path,
+    z1: Option<mpsc::Sender<z1::Incoming>>,
 ) -> io::Result<()> {
     let mut local_buf = vec![0; 2 * batch::MAX_DATAGRAM];
     let mut public_buf = vec![0; batch::MAX_DATAGRAM];
@@ -233,9 +247,9 @@ async fn relay(
     loop {
         let (received, buf, inbound, path, outbound, opposite) = tokio::select! {
             packet = local.recv_from(&mut local_buf[..batch::MAX_DATAGRAM]) =>
-                (packet, &mut local_buf, &local, &mut local_path, &public, &mut remote_path),
+                (packet, &mut local_buf, &local, &mut local_path, &*public, &mut remote_path),
             packet = public.recv_from(&mut public_buf) =>
-                (packet, &mut public_buf, &public, &mut remote_path, &local, &mut local_path),
+                (packet, &mut public_buf, &*public, &mut remote_path, &local, &mut local_path),
         };
         let (size, from) = match received {
             Ok(received) => received,
@@ -243,6 +257,22 @@ async fn relay(
             Err(error) => return Err(error),
         };
         let packet = &buf[..size];
+        if std::ptr::eq(inbound, &*public) && packet.starts_with(z1::MAGIC) {
+            if let Some(tx) = &z1
+                && from.ip().to_canonical() == path.expected_ip
+                && (z1::OVERHEAD..=z1::UP_MTU).contains(&size)
+                && let Ok(slot) = tx.try_reserve()
+            {
+                let mut bytes = [0; z1::UP_MTU];
+                bytes[..size].copy_from_slice(packet);
+                slot.send(z1::Incoming {
+                    peer: from,
+                    size,
+                    bytes,
+                });
+            }
+            continue;
+        }
         if !path.accepts(from, packet) {
             continue;
         }

@@ -26,10 +26,14 @@ pub(crate) enum Protection {
 impl Protection {
     // A budget estimate, not a substitute for charging the actual encoded size:
     // small frames and short final groups have proportionally larger parity.
-    pub(crate) fn nominal_percent(self) -> u32 {
+    pub(crate) fn nominal_percent(self, z1: bool) -> u32 {
         match self {
             Self::Off => 0,
             Self::Reference => 8,
+            // At 8 Mbit/s with stereo, two 1248-byte repair packets per
+            // 60 Hz picture require 1.20 Mbit/s. Reserve both lanes when
+            // bursts persist. The total including audio remains unchanged.
+            Self::Strong if z1 => 20,
             Self::Strong => 16,
         }
     }
@@ -74,14 +78,18 @@ impl Protection {
 }
 
 fn is_reference(packet: &Packet, codec: VideoCodec) -> bool {
+    reference_payload(&packet.payload, codec)
+}
+
+pub(crate) fn reference_payload(payload: &[u8], codec: VideoCodec) -> bool {
     if codec == VideoCodec::H265 {
         // *_R VCL types can be references; IRAPs and VPS/SPS/PPS also
         // protect dependent pictures. The original FU type is in byte 2.
         let reference = |ty| matches!(ty, 1 | 3 | 5 | 7 | 9 | 16..=21 | 32..=34);
-        return match hevc_kind(&packet.payload) {
-            Some(49) => packet.payload.get(2).is_some_and(|fu| reference(fu & 0x3f)),
+        return match hevc_kind(payload) {
+            Some(49) => payload.get(2).is_some_and(|fu| reference(fu & 0x3f)),
             Some(48) => {
-                let mut rest = &packet.payload[2..];
+                let mut rest = &payload[2..];
                 while let Some((len, body)) = rest.split_first_chunk::<2>() {
                     let Some((nal, next)) =
                         body.split_at_checked(u16::from_be_bytes(*len) as usize)
@@ -99,7 +107,7 @@ fn is_reference(packet: &Packet, codec: VideoCodec) -> bool {
             None => false,
         };
     }
-    let Some(&first) = packet.payload.first() else {
+    let Some(&first) = payload.first() else {
         return false;
     };
     // FU-A preserves the original NRI. A STAP-A from our H.264 payloader

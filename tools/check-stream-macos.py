@@ -14,8 +14,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 group = parser.add_mutually_exclusive_group()
-group.add_argument("--udp-video", action="store_true", help="experiment with Z1 encrypted UDP video on synthetic loopback only")
-group.add_argument("--profile", choices=("recovery","congested","limited","repair","transition","tail"), help="shape the loopback UDP media path")
+parser.add_argument("--udp-video", action="store_true", help="negotiate the native Z1 media path with synthetic footage")
+group.add_argument("--profile", choices=("steady","recovery","congested","limited","repair","transition","tail","audio","blocked","cut","video-cut"), help="shape the loopback UDP media path")
 group.add_argument("--client-042", type=Path, help="also usable with the archived 0.4.2 QA client binary")
 group.add_argument("--two-streams", action="store_true", help="pair two local synthetic hosts, record both streams, then disconnect them independently")
 parser.add_argument("--output", type=Path, required=True)
@@ -37,9 +37,16 @@ parser.add_argument("--frame-generation", action="store_true", help="enable low-
 parser.add_argument("--metalfx", action="store_true", help="enable MetalFX Spatial when the playback viewport exceeds the incoming frame")
 parser.add_argument("--audio", action="store_true", help="send a synthetic stereo Opus tone to an isolated test output")
 parser.add_argument("--no-video-repair", action="store_true", help="run the same link with video repair feedback disabled")
+parser.add_argument("--quality", action="store_true", help="compare decoded NV12 with the panning reference, separately from latency tests")
 args = parser.parse_args()
-if args.udp_video and (not (args.synthetic_motion or args.synthetic) or args.bitrate.lower() == "auto"):
-    parser.error("--udp-video requires synthetic footage and a fixed bitrate")
+if args.quality and (not args.synthetic_motion or args.client_042 or args.two_streams):
+    parser.error("--quality requires one synthetic motion stream")
+if args.udp_video and (not (args.synthetic_motion or args.synthetic or args.two_streams) or args.client_042):
+    parser.error("--udp-video requires a current synthetic fixture")
+if args.profile in ("blocked", "cut", "video-cut") and not args.udp_video:
+    parser.error("The fallback profiles require --udp-video")
+if args.profile == "audio" and not args.audio:
+    parser.error("The audio loss profile requires --audio")
 if not 30 <= args.fps <= 240:
     parser.error("--fps expects a frame rate from 30 to 240")
 try:
@@ -97,6 +104,10 @@ with tempfile.TemporaryDirectory(prefix="nuvion-scene-") as tmp, ExitStack() as 
         env["ZET_QA_UDP_VIDEO"] = "1"
     else:
         env.pop("ZET_QA_UDP_VIDEO", None)
+    if args.quality:
+        env["ZET_QA_MEASURE_PSNR"] = "1"
+    else:
+        env.pop("ZET_QA_MEASURE_PSNR", None)
     if args.no_vsync:
         env["ZET_QA_NO_VSYNC"] = "1"
     if args.frame_generation:
@@ -161,8 +172,26 @@ with tempfile.TemporaryDirectory(prefix="nuvion-scene-") as tmp, ExitStack() as 
     if "error" in result:
         (args.output / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
         raise SystemExit(result["error"])
-    if args.udp_video and result.get("delivery", {}).get("path") != "Z1":
-        raise SystemExit("This QA binary did not exercise Z1 UDP video")
+    (args.output / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.quality and not result.get("quality", {}).get("samples"):
+        raise SystemExit("Missing decoded quality samples")
+    if args.two_streams and result.get("transport") != ("Z1" if args.udp_video else "WebRTC"):
+        raise SystemExit("Unexpected transport for concurrent viewers")
+    if args.udp_video and not args.two_streams:
+        fallback = args.profile in ("blocked", "cut", "video-cut")
+        expected = "WebRTC" if fallback else "Z1"
+        if result.get("delivery", {}).get("path") != expected or result["client"].get("transport") != expected:
+            raise SystemExit(f"The receiver did not use {expected} as expected")
+        if result["host"].get("transport") != expected:
+            raise SystemExit(f"The sender did not use {expected} as expected")
+        if args.profile in ("cut", "video-cut") and not result["link"]["z1Media"]:
+            raise SystemExit("No Z1 media before fallback")
+        if args.profile in ("cut", "video-cut") and "fallbackVideoMs" not in result["link"]:
+            raise SystemExit("No WebRTC video after Z1 was cut")
+        if args.profile == "audio" and result["client"].get("z1AudioRecovered", 0) < 32:
+            raise SystemExit("Not all isolated audio losses were repaired")
+    if args.profile == "audio" and result["link"]["injectedDrops"] != 32:
+        raise SystemExit("Audio loss profile did not reach all 32 drops")
     if link:
         if args.profile == "recovery" and result["link"]["injectedDrops"] != 5:
             raise SystemExit("Recovery profile did not reach all five drops")

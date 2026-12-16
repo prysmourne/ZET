@@ -47,6 +47,7 @@ pub(super) struct Sender {
     restorable: Option<Position>,
     reset: bool,
     pub(super) confirm_at: Option<std::time::Instant>,
+    pub(super) confirm_by: Option<std::time::Instant>,
 }
 
 impl Sender {
@@ -58,7 +59,13 @@ impl Sender {
         json!({"type":"motion-begin","grant":grant})
     }
 
+    #[cfg(test)]
     pub(super) fn update(&mut self, next: Position) -> Option<Value> {
+        self.advance(next)?;
+        Some(self.snapshot())
+    }
+
+    pub(super) fn advance(&mut self, next: Position) -> Option<()> {
         let (seq, position) = match self.last {
             None => (1, next),
             Some(previous) => {
@@ -81,7 +88,32 @@ impl Sender {
             absolute => absolute,
         });
         self.reset = false;
-        Some(self.snapshot())
+        Some(())
+    }
+
+    // The complete displacement is authoritative. A later snapshot or the
+    // ordered boundary repairs any missed update without replaying a click.
+    pub(super) fn send_z1(&self, link: &crate::z1::Link) -> bool {
+        let (Some(grant), Some(sample)) = (self.grant, self.last) else {
+            return false;
+        };
+        let mut data = [0; 48];
+        data[..16].copy_from_slice(grant.as_bytes());
+        data[16..24].copy_from_slice(&self.epoch.to_be_bytes());
+        data[24..32].copy_from_slice(&sample.seq.to_be_bytes());
+        let bytes = match sample.position {
+            Position::Relative { dx, dy } => {
+                data[32..34].copy_from_slice(&dx.to_be_bytes());
+                data[34..36].copy_from_slice(&dy.to_be_bytes());
+                36
+            }
+            Position::Absolute { x, y } => {
+                data[32..40].copy_from_slice(&x.to_be_bytes());
+                data[40..48].copy_from_slice(&y.to_be_bytes());
+                48
+            }
+        };
+        link.try_send(crate::z1::MOTION, &data[..bytes]).is_ok()
     }
 
     pub(super) fn snapshot(&self) -> Value {
@@ -90,6 +122,7 @@ impl Sender {
 
     pub(super) fn end(&mut self, event: Option<&Value>) -> Value {
         self.confirm_at = None;
+        self.confirm_by = None;
         let kind = event.and_then(|value| value["type"].as_str());
         if self.reset && matches!(kind, Some("button" | "wheel")) {
             self.last = self
@@ -105,6 +138,28 @@ impl Sender {
         self.epoch = self.epoch.wrapping_add(1);
         message
     }
+}
+
+pub(crate) fn decode(data: &[u8]) -> Option<(Uuid, u64, Snapshot)> {
+    let position = match data.len() {
+        36 => Position::Relative {
+            dx: i16::from_be_bytes(data[32..34].try_into().unwrap()),
+            dy: i16::from_be_bytes(data[34..36].try_into().unwrap()),
+        },
+        48 => {
+            let x = f64::from_be_bytes(data[32..40].try_into().unwrap());
+            let y = f64::from_be_bytes(data[40..48].try_into().unwrap());
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            Position::Absolute { x, y }
+        }
+        _ => return None,
+    };
+    let grant = Uuid::from_bytes(data[..16].try_into().unwrap());
+    let epoch = u64::from_be_bytes(data[16..24].try_into().unwrap());
+    let seq = u64::from_be_bytes(data[24..32].try_into().unwrap());
+    Some((grant, epoch, Snapshot { seq, position }))
 }
 
 #[derive(Default)]
@@ -276,6 +331,32 @@ mod tests {
             ),
             _ => panic!("unexpected packet"),
         }
+    }
+
+    #[test]
+    fn ordered_copy_fills_an_overtaken_click_without_replaying_the_fast_copy() {
+        let (mut tx, mut rx, mut mouse) =
+            (Sender::default(), Receiver::default(), Mouse::default());
+        let id = Uuid::new_v4();
+        rx.grant(Some(id));
+        let begin = tx.begin(id);
+        tx.advance(Position::Relative { dx: -40, dy: 17 }).unwrap();
+        let down = tx.end(Some(&json!({"type":"button","button":3,"down":true})));
+        tx.advance(Position::Relative { dx: 19, dy: -20 }).unwrap();
+        let up = tx.end(Some(&json!({"type":"button","button":3,"down":false})));
+        // A datagram arriving ahead of activation or a preceding epoch must
+        // wait for its ordered copy. The same epoch cannot be applied twice.
+        for msg in [&down, &begin, &up] {
+            deliver(&mut rx, &mut mouse, msg);
+        }
+        assert!(mouse.clicks.is_empty());
+        for msg in [&down, &down, &up, &up, &down] {
+            deliver(&mut rx, &mut mouse, msg);
+        }
+        assert_eq!(mouse.clicks, [(true, -40, 17), (false, -21, -3)]);
+        rx.grant(None);
+        deliver(&mut rx, &mut mouse, &tx.end(Some(&json!({"type":"reset"}))));
+        assert_eq!(mouse.resets, 0);
     }
 
     #[test]

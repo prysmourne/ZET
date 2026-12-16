@@ -84,14 +84,12 @@ async fn exercise(dir: &Path) -> Result<Value, String> {
         .map_err(|e| format!("Invalid QA source size: {e}"))?;
     let synthetic = motion_size.is_some() || env::var_os("NUVION_QA_PIXELS").is_some();
     let udp = env::var_os("ZET_QA_UDP_VIDEO").is_some();
-    let trial = synthetic
-        && env::var_os("NUVION_QA_LINK").is_none()
-        && env::var_os("NUVION_QA_EXTERNAL_PLAY").is_none();
-    if udp && (!trial || bitrate_mbps.is_none()) {
-        return Err("Z1 requires single-process synthetic loopback at a fixed bitrate.".into());
+    let trial = synthetic && env::var_os("NUVION_QA_EXTERNAL_PLAY").is_none();
+    if udp && !trial {
+        return Err("Z1 measurement requires a synthetic fixture.".into());
     }
     if trial {
-        crate::rtc::udp::setup(udp).await?;
+        crate::rtc::udp::setup()?;
     }
     let source = if let Some(size) = motion_size {
         size.validate()?;
@@ -176,6 +174,7 @@ async fn exercise(dir: &Path) -> Result<Value, String> {
             "Zet QA host".into(),
             key,
             ClientVideo {
+                prefer_z1: udp,
                 codec,
                 fps: Some(fps),
                 resolution: Some(size),
@@ -414,6 +413,21 @@ async fn exercise(dir: &Path) -> Result<Value, String> {
         "screen-captured-window"
     };
     let mut result = json!({"source":fixture, "host":stats.as_ref(), "client":client});
+    if motion_size.is_some() && env::var_os("ZET_QA_MEASURE_PSNR").is_some() {
+        unsafe extern "C" {
+            fn nuv_quality_read(totals: *mut u64);
+        }
+        let mut totals = [0u64; 5];
+        // The native fixture copies exactly five counters under the sample lock.
+        unsafe { nuv_quality_read(totals.as_mut_ptr()) };
+        let [samples, y_count, y_error, uv_count, uv_error] = totals;
+        if samples == 0 || y_count == 0 || uv_count == 0 {
+            return Err("No decoded frames matched the motion reference.".into());
+        }
+        let psnr = |n: u64, squared: u64| 10. * (255. * 255. * n as f64 / squared as f64).log10();
+        result["quality"] = json!({"samples":samples, "lumaPsnrDb":psnr(y_count,y_error),
+            "chromaPsnrDb":psnr(uv_count,uv_error)});
+    }
     if trial {
         result["delivery"] = crate::rtc::udp::report()?;
     }

@@ -27,7 +27,7 @@ const PREBUFFER: Duration = Duration::from_millis(20);
 const MAX_AGE: Duration = Duration::from_millis(80);
 const PLAYBACK_QUEUE: usize = 12;
 // CBR makes the payload and the audio reservation in the link budget agree.
-const PACKET_BYTES: usize = BITRATE_BPS as usize * FRAMES / (8 * RATE as usize);
+pub(crate) const PACKET_BYTES: usize = BITRATE_BPS as usize * FRAMES / (8 * RATE as usize);
 
 fn encoder() -> Result<Encoder, opus::Error> {
     let mut encoder = Encoder::new(RATE, Channels::Stereo, Application::LowDelay)?;
@@ -62,7 +62,7 @@ impl CaptureClock {
 pub struct Encoded {
     pub timestamp: u32,
     pub payload: Vec<u8>,
-    captured: Instant,
+    pub(crate) captured: Instant,
 }
 
 pub struct CaptureStream {
@@ -180,11 +180,7 @@ impl Playback {
         let worker = Arc::clone(&stats);
         thread::Builder::new()
             .name("Zet game sound".into())
-            .spawn(move || {
-                if let Err(error) = play(rx, &worker) {
-                    *worker.error.lock().unwrap() = Some(error);
-                }
-            })
+            .spawn(move || run_speaker(rx, &worker, Duration::from_secs(1), play))
             .map_err(|e| e.to_string())?;
         Ok(Self { packets, stats })
     }
@@ -241,7 +237,30 @@ fn feed_playout(
     prime
 }
 
-fn play(rx: sync::Receiver<(Instant, Packet)>, stats: &Counters) -> Result<(), String> {
+// A transient device error must not disconnect the receiver shared by both
+// transports. Keep one worker and discard stale audio until the next attempt.
+fn run_speaker(
+    rx: sync::Receiver<(Instant, Packet)>,
+    stats: &Counters,
+    interval: Duration,
+    mut run: impl FnMut(&sync::Receiver<(Instant, Packet)>, &Counters) -> Result<(), String>,
+) {
+    while let Err(error) = run(&rx, stats) {
+        *stats.error.lock().unwrap() = Some(error);
+        let retry = Instant::now() + interval;
+        while let Some(wait) = retry.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(wait) {
+                Ok(_) => {
+                    stats.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => break,
+            }
+        }
+    }
+}
+
+fn play(rx: &sync::Receiver<(Instant, Packet)>, stats: &Counters) -> Result<(), String> {
     if stats.stopped.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -255,7 +274,9 @@ fn play(rx: sync::Receiver<(Instant, Packet)>, stats: &Counters) -> Result<(), S
         Some(device::Speaker::open()?)
     };
     let mut jitter = playout::Jitter::new().map_err(|e| e.to_string())?;
+    stats.error.lock().unwrap().take();
     let mut deadline: Option<Instant> = None;
+    let mut resume = None;
     let mut pcm = [0; SAMPLES];
     while !stats.stopped.load(Ordering::Acquire) {
         let now = Instant::now();
@@ -292,6 +313,9 @@ fn play(rx: sync::Receiver<(Instant, Packet)>, stats: &Counters) -> Result<(), S
                 .dropped
                 .fetch_add(jitter.take_drops(), Ordering::Relaxed);
             deadline = result.active.then_some(due + PERIOD);
+            if !result.active {
+                resume = Some(due + PERIOD);
+            }
             continue;
         }
         let item = if let Some(due) = deadline {
@@ -306,9 +330,14 @@ fn play(rx: sync::Receiver<(Instant, Packet)>, stats: &Counters) -> Result<(), S
                 Err(_) => break,
             }
         };
-        if let Some(next) = feed_playout(&mut jitter, std::iter::once(item), Instant::now(), stats)
-        {
-            deadline = Some(next);
+        let now = Instant::now();
+        if let Some(next) = feed_playout(&mut jitter, std::iter::once(item), now, stats) {
+            deadline = Some(match (resume.take(), jitter.resume_after()) {
+                (Some(at), Some(gap)) if now.saturating_duration_since(at) < MAX_AGE => {
+                    (at + gap).clamp(now, next)
+                }
+                _ => next,
+            });
         }
     }
     Ok(())
@@ -341,6 +370,24 @@ fn verifies_tone(pcm: &[i16; SAMPLES]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speaker_reopens_with_the_same_channel_after_a_temporary_failure() {
+        let (tx, rx) = sync::sync_channel(2);
+        let stats = Counters::default();
+        let mut calls = 0;
+        run_speaker(rx, &stats, Duration::ZERO, |rx, stats| {
+            calls += 1;
+            if calls == 1 {
+                return Err("unavailable".into());
+            }
+            assert_eq!(stats.error.lock().unwrap().as_deref(), Some("unavailable"));
+            tx.try_send((Instant::now(), Packet::default())).unwrap();
+            assert!(rx.try_recv().is_ok());
+            Ok(())
+        });
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn speaker_startup_counts_towards_prebuffer_and_pending_audio_beats_concealment() {

@@ -11,6 +11,46 @@ pub(crate) fn hevc_kind(nal: &[u8]) -> Option<u8> {
     (first & 0x80 == 0 && second & 7 != 0).then_some((first >> 1) & 0x3f)
 }
 
+fn prefixes(frame: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    // Search for the uncommon terminator in bulk, then check its two
+    // preceding zeros. Emulation-prevention bytes must remain untouched.
+    memchr_iter(1, frame)
+        .filter(|&i| i >= 2 && frame[i - 2] == 0 && frame[i - 1] == 0)
+        .map(|i| i - 2)
+}
+
+fn nals(
+    frame: &[u8],
+    start: usize,
+    prefixes: impl Iterator<Item = usize>,
+) -> impl Iterator<Item = &[u8]> {
+    let mut start = start;
+    prefixes
+        .chain(std::iter::once(frame.len()))
+        .map(move |next| {
+            // GStreamer can mix three- and four-byte prefixes. Keep zeros at
+            // the end of the last NAL, including any CABAC padding.
+            let mut end = next;
+            if next != frame.len() {
+                while end > start && frame[end - 1] == 0 {
+                    end -= 1;
+                }
+            }
+            let nal = &frame[start..end];
+            start = next + 3;
+            nal
+        })
+}
+
+pub(crate) fn annex_b(frame: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
+    let mut prefixes = prefixes(frame);
+    let first = prefixes.next()?;
+    if frame[..first].iter().any(|&b| b != 0) {
+        return None;
+    }
+    Some(nals(frame, first + 3, prefixes))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct VideoPayloader(pub VideoCodec);
 
@@ -19,11 +59,7 @@ impl Payloader for VideoPayloader {
         if frame.is_empty() {
             return Ok(Vec::new());
         }
-        // Search for the uncommon terminator in bulk, then check its two
-        // preceding zeros. Emulation-prevention bytes must remain untouched.
-        let mut prefixes = memchr_iter(1, frame)
-            .filter(|&i| i >= 2 && frame[i - 2] == 0 && frame[i - 1] == 0)
-            .map(|i| i - 2);
+        let mut prefixes = prefixes(frame);
         let first = prefixes.next();
         let start = match (self.0, first) {
             (VideoCodec::H264, _) if mtu <= 2 => return Err(Error::ErrBufferTooSmall),
@@ -33,23 +69,7 @@ impl Payloader for VideoPayloader {
             (_, Some(i)) => i + 3,
         };
         let mut packets = Vec::with_capacity(frame.len().div_ceil(mtu));
-        let mut start = start;
-        let mut nals = prefixes
-            .chain(std::iter::once(frame.len()))
-            .map(|next| {
-                // GStreamer can mix three- and four-byte prefixes. Keep zeros at
-                // the end of the last NAL, including any CABAC padding.
-                let mut end = next;
-                if next != frame.len() {
-                    while end > start && frame[end - 1] == 0 {
-                        end -= 1;
-                    }
-                }
-                let nal = &frame[start..end];
-                start = next + 3;
-                nal
-            })
-            .peekable();
+        let mut nals = nals(frame, start, prefixes).peekable();
 
         while let Some(nal) = nals.next() {
             match self.0 {

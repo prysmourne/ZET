@@ -26,9 +26,18 @@ class Profile:
     disturbances: tuple = ()
     measure_after_warmup: bool = False
     markers_only: bool = False
+    audio_only: bool = False
+    stop_z1_ms: int | None = None
+    video_only: bool = False
 
 
 PROFILES = {
+    "steady": Profile(4, 40000, 110),
+    "blocked": Profile(3, 40000, 110, stop_z1_ms=-1),
+    "cut": Profile(3, 40000, 110, stop_z1_ms=3000),
+    "video-cut": Profile(3, 40000, 110, stop_z1_ms=3000, video_only=True),
+    "audio": Profile(3, 40000, 110, measure_after_warmup=True, audio_only=True,
+                     disturbances=tuple((1000 + n * 350, 1, 0) for n in range(32))),
     "congested": Profile(5, 6000, 150, 1250, 12000, 4000, 8000),
     "limited": Profile(3, 8000, 110, 5000, 32000, 3000, 24000),
     # Start after the first decoded frame; narrow the path, then reopen it.
@@ -57,6 +66,7 @@ class MediaLink(asyncio.DatagramProtocol):
         self.host_port = host_port
         self.profile = profile
         self.client = None
+        self.z1_client = None
         self.last_departure = 0.0
         self.timers = set()
         self.epoch = None
@@ -65,6 +75,7 @@ class MediaLink(asyncio.DatagramProtocol):
     def clear_counters(self):
         self.stats = {"outbound": 0, "dropped": 0, "injectedDrops": 0, "delayed": 0}
         self.markers = {}
+        self.stats["z1Media"] = 0
         if self.profile.markers_only:
             self.stats["markerRetryMs"] = []
         self.disturbance = 0
@@ -82,13 +93,24 @@ class MediaLink(asyncio.DatagramProtocol):
             return
         now = self.loop.time()
         departure = now
+        # The authenticated Z1 header identifies packet classes only. Frame
+        # numbers and payloads stay encrypted even in the fixture.
+        kind = packet[3] if len(packet) >= 24 and packet.startswith(b"Z1\x01") else None
+        elapsed = (now - self.epoch) * 1000 if self.epoch is not None else -1
+        p = self.profile
+        if (kind is not None and p.stop_z1_ms is not None and elapsed >= p.stop_z1_ms
+                and (not p.video_only or kind in (6, 7, 8, 10, 14))):
+            return
         if source[1] == self.host_port:
-            if self.client is None:
+            destination = self.z1_client if kind is not None else self.client
+            if destination is None:
                 return
-            destination = self.client
+            if (p.stop_z1_ms is not None and 0 <= p.stop_z1_ms <= elapsed
+                    and len(packet) >= 12 and packet[0] >> 6 == 2 and packet[1] & 127 in (96, 102)):
+                self.stats.setdefault("fallbackVideoMs", elapsed - p.stop_z1_ms)
             self.stats["outbound"] += 1
-            p = self.profile
-            elapsed = (now - self.epoch) * 1000 if self.epoch is not None else -1
+            if kind in (6, 7):
+                self.stats["z1Media"] += 1
             phase = elapsed % p.cycle_ms if elapsed >= 0 and p.cycle_ms else -1
             rate = p.congested_kbps if p.start_ms <= phase < p.end_ms else p.normal_kbps
             # Start the controlled loss comparison from a clean stream. An
@@ -101,33 +123,44 @@ class MediaLink(asyncio.DatagramProtocol):
                     return
                 self.last_departure = departure
             if p.markers_only and self.markers:
-                # Sequence number, timestamp and SSRC identify one RTP packet.
-                dropped = self.markers.pop(packet[2:12], None)
+                # This profile drops only one marker at a time. Z1 retries
+                # carry a fresh nonce and an explicit resend tag.
+                dropped = self.markers.pop("z1" if kind == 8 else packet[2:12], None)
                 if dropped is not None:
                     self.stats["markerRetryMs"].append((now - dropped) * 1000)
             if self.disturbance < len(p.disturbances):
                 start, count, delay = p.disturbances[self.disturbance]
                 # The host offers AVC on 96 and HEVC on 102 (rtc/codecs.rs).
                 # SRTP leaves the RTP version and payload type in the clear.
-                video = len(packet) >= 12 and packet[0] >> 6 == 2 and (packet[1] & 0x7f) in (96, 102)
-                if elapsed >= start and video and (not p.markers_only or packet[1] & 0x80):
+                rtp = len(packet) >= 12 and packet[0] >> 6 == 2
+                video = kind in (6, 7) or (rtp and (packet[1] & 0x7f) in (96, 102))
+                marker = kind == 7 or (rtp and packet[1] & 0x80)
+                audio = kind == 11 or (rtp and (packet[1] & 0x7f) == 111)
+                selected = audio if p.audio_only else video and (not p.markers_only or marker)
+                if elapsed >= start and selected:
                     self.affected += 1
                     if self.affected == count:
                         self.disturbance += 1
                         self.affected = 0
                     if not delay:
                         if p.markers_only:
-                            self.markers[packet[2:12]] = now
+                            self.markers["z1" if kind == 7 else packet[2:12]] = now
                         self.stats["injectedDrops"] += 1
                         self.stats["dropped"] += 1
                         return
                     departure += delay / 1000
                     self.stats["delayed"] += 1
         else:
-            if self.client is None:
-                self.client = source
-            if source != self.client:
-                return
+            if kind is not None:
+                if self.z1_client is None:
+                    self.z1_client = source
+                if source != self.z1_client:
+                    return
+            else:
+                if self.client is None:
+                    self.client = source
+                if source != self.client:
+                    return
             destination = (LOOPBACK, self.host_port)
 
         def forward():
